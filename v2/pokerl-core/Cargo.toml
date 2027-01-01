@@ -17,5 +17,12 @@ pikapro-rl = { path = "../.pikapro/crates/pikapro-rl" }
 pikapro-teams = { path = "../.pikapro/crates/pikapro-teams" }
 pikapro-view = { path = "../.pikapro/crates/pikapro-view" }
 
+[features]
+probe = ["pikapro/probe"]
+
+[[bin]]
+name = "damage_check"
+required-features = ["probe"]
+
 [lints]
 workspace = true

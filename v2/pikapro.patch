@@ -33,6 +33,20 @@ index a3e7a93..342a72b 100644
  default-members = ["crates/pikapro-data", "crates/pikapro", "crates/pikapro-protocol", "crates/pikapro-validate", "crates/pikapro-teams", "crates/pikapro-server", "crates/pikapro-cli", "crates/pikapro-conformance", "crates/pikapro-showdown-server", "crates/pikapro-view", "crates/pikapro-rl", "benches"]
  
  [workspace.package]
+diff --git a/crates/pikapro/Cargo.toml b/crates/pikapro/Cargo.toml
+index cc12c3d..3b26993 100644
+--- a/crates/pikapro/Cargo.toml
++++ b/crates/pikapro/Cargo.toml
+@@ -13,5 +13,9 @@ categories = ["simulation", "games"]
+ [dependencies]
+ pikapro-data.workspace = true
+ 
++[features]
++# Lets a test ask the running battle what a move would roll (`probe_move`).
++probe = []
++
+ [lints]
+ workspace = true
 diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
 index ee52c2c..5e93e4f 100644
 --- a/crates/pikapro/src/battle.rs
@@ -77,10 +91,10 @@ index 36e3a45..5b093b8 100644
  pub use rng::{BattleRng, Seed};
 diff --git a/crates/pikapro/src/rebuild.rs b/crates/pikapro/src/rebuild.rs
 new file mode 100644
-index 0000000..8e2ab5f
+index 0000000..0ea48a5
 --- /dev/null
 +++ b/crates/pikapro/src/rebuild.rs
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,339 @@
 +//! Battles built from a state instead of from two teams.
 +//!
 +//! [`Battle::new`](crate::Battle::new) starts at turn 1 and
@@ -369,6 +383,57 @@ index 0000000..8e2ab5f
 +    mon.stats[Stat::Hp] = max;
 +    mon.set_stats[Stat::Hp] = max;
 +}
++
++// ---------------------------------------------------------------------------
++// Asking the running battle about damage, to test a calculator against it.
++
++/// One damage roll of a probed move.
++#[cfg(feature = "probe")]
++#[derive(Clone, Copy, Debug)]
++pub struct ProbeRoll {
++    /// The move that rolled (one another move called, maybe).
++    pub move_id: MoveId,
++    /// Which of its hits, from 1.
++    pub hit: u8,
++    /// The damage, before the target's HP caps it.
++    pub damage: u32,
++    /// It was a critical hit.
++    pub crit: bool,
++}
++
++#[cfg(feature = "probe")]
++thread_local! {
++    static ROLLS: core::cell::RefCell<Vec<ProbeRoll>> = const { core::cell::RefCell::new(Vec::new()) };
++}
++
++#[cfg(feature = "probe")]
++pub(crate) fn record_roll(roll: ProbeRoll) {
++    ROLLS.with_borrow_mut(|r| r.push(roll));
++}
++
++#[cfg(feature = "probe")]
++impl Battle {
++    /// Terastallizes `side`'s active Pokémon on the spot.
++    pub fn probe_tera(&mut self, side: SideId) {
++        resolve::tera::terastallize(self, crate::state::Position::new(side, 0));
++    }
++
++    /// The Speed of `side`'s active Pokémon as the turn order counts it,
++    /// Trick Room aside.
++    pub fn probe_speed(&mut self, side: SideId) -> u32 {
++        resolve::events::get_stat(self, crate::state::Position::new(side, 0), Stat::Spe, false, false)
++    }
++
++    /// Has `side`'s active Pokémon use `move_id` on the one opposite, out of
++    /// turn, and returns every damage roll it made. The battle is good for
++    /// nothing else afterwards: probe a fork.
++    pub fn probe_move(&mut self, side: SideId, move_id: MoveId) -> Vec<ProbeRoll> {
++        ROLLS.with_borrow_mut(Vec::clear);
++        let (user, target) = (crate::state::Position::new(side, 0), crate::state::Position::new(side.foe(), 0));
++        resolve::probe_use_move(self, user, move_id, target);
++        ROLLS.with_borrow_mut(core::mem::take)
++    }
++}
 diff --git a/crates/pikapro/src/resolve/items/held.rs b/crates/pikapro/src/resolve/items/held.rs
 index cb07f71..00fd1ba 100644
 --- a/crates/pikapro/src/resolve/items/held.rs
@@ -442,7 +507,7 @@ index cb07f71..00fd1ba 100644
  // Items checked at their call sites.
  
 diff --git a/crates/pikapro/src/resolve/mod.rs b/crates/pikapro/src/resolve/mod.rs
-index fa181f5..ea5cc4c 100644
+index fa181f5..e67dac1 100644
 --- a/crates/pikapro/src/resolve/mod.rs
 +++ b/crates/pikapro/src/resolve/mod.rs
 @@ -82,7 +82,7 @@ pub(crate) use field::{gravity, grounded};
@@ -486,3 +551,46 @@ index fa181f5..ea5cc4c 100644
  /// Showdown's `endTurn`.
  fn next_turn(battle: &mut Battle) {
      battle.state.turn += 1;
+@@ -1514,3 +1530,20 @@ mod hp_fraction_tests {
+         assert_eq!(hp_fraction(0, 1, 8), 0);
+     }
+ }
++
++/// [`moves::use_move`] on the one opposite, for `rebuild.rs`'s probe.
++#[cfg(feature = "probe")]
++pub(crate) fn probe_use_move(battle: &mut Battle, user: Position, move_id: pikapro_data::MoveId, target: Position) {
++    let data = *battle.format.dex.move_(move_id);
++    abilities::misc::begin_move_action(battle, user, move_id);
++    let mut priority = data.priority + power::modify_priority(battle, user, move_id);
++    let event = pikapro_data::Event::ModifyPriority;
++    let relay = events::Relay::Num(priority as i32);
++    if let events::Relay::Num(n) = events::move_event(battle, event, user, Some(target), move_id, &data, relay) {
++        priority = n as i8;
++    }
++    battle.active_move = Some((user, move_id));
++    order::set_active_move(battle, move_id, None, Some(priority));
++    battle.move_state.active_target = Some(target);
++    moves::use_move(battle, user, move_id, &data, Some(target), None);
++}
+diff --git a/crates/pikapro/src/resolve/moves.rs b/crates/pikapro/src/resolve/moves.rs
+index 1161087..213b70b 100644
+--- a/crates/pikapro/src/resolve/moves.rs
++++ b/crates/pikapro/src/resolve/moves.rs
+@@ -1596,9 +1596,15 @@ pub(super) fn roll_damage(
+ ) -> Option<u32> {
+     // The damage calculation's handlers add or remove no effects: its
+     // events share one set of masks.
+-    events::with_cached_masks(battle, events::Target::Pokemon(target), Some(pos), |battle| {
++    let damage = events::with_cached_masks(battle, events::Target::Pokemon(target), Some(pos), |battle| {
+         roll_damage_inner(battle, pos, target, move_id, data, spread, typeless, hit)
+-    })
++    });
++    #[cfg(feature = "probe")]
++    if let Some(damage) = damage {
++        let crit = battle.move_state.hit_data_mut(target).crit;
++        crate::rebuild::record_roll(crate::rebuild::ProbeRoll { move_id, hit, damage, crit });
++    }
++    damage
+ }
+ 
+ #[expect(clippy::too_many_arguments, reason = "mirrors getDamage's inputs")]

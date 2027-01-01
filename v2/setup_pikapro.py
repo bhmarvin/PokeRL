@@ -17,7 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-URL = "https://github.com/jychang/pikapro-engine"
+URL = "https://github.com/spedr/pikapro-engine.git"
 COMMIT = "bd86e0728a719207e564e6a3e05baf08c35d5f27"
 HERE = Path(__file__).resolve().parent
 CLONE = HERE / ".pikapro"
