@@ -1,14 +1,15 @@
 """Self-play opponent: wraps a PPO checkpoint as a poke_env Player.
 
-Supports periodic weight refresh from a checkpoint file on disk,
-enabling true self-play where the opponent evolves during training.
+Between battles it loads its checkpoint file again if the file has changed,
+so the opponent evolves during training. When the checkpoint came from a
+CheckpointPool, it also reports each finished battle back to the pool.
 """
 from __future__ import annotations
 
+import io
 import os
 import random
-import time
-from typing import Optional, Union
+from typing import Optional
 
 import numpy as np
 from stable_baselines3 import PPO
@@ -21,14 +22,15 @@ from poke_env.ps_client import AccountConfiguration
 
 from brent_agent import VECTOR_LENGTH, BrentObservationVectorBuilder
 from brent_agent.agent import BrentsRLAgent
+from checkpoint_pool import append_result, read_checkpoint_tag
 
 
 class SelfPlayPlayer(Player):
     """A poke_env Player that chooses moves via a PPO checkpoint.
 
-    Supports automatic weight refresh: periodically checks if the
-    checkpoint file has been updated on disk and reloads weights.
-    This enables true self-play where the opponent evolves.
+    The checkpoint file is checked at the start of each battle, never in the
+    middle of one, so a battle is played by one opponent from start to finish
+    and its result belongs to that opponent.
     """
 
     def __init__(
@@ -39,7 +41,6 @@ class SelfPlayPlayer(Player):
         battle_format: str = "gen9randombattle",
         log_level: int = 40,
         start_listening: bool = False,
-        refresh_interval: int = 200,
     ):
         uid = f"{os.getpid()}{random.randint(1000, 9999)}"
         super().__init__(
@@ -52,39 +53,55 @@ class SelfPlayPlayer(Player):
         )
         self._checkpoint_path = checkpoint_path
         self._device = device
-        self._refresh_interval = refresh_interval
-        self._move_count = 0
-        self._last_mtime: float = 0.0
+        self._file_signature: Optional[tuple[int, int]] = None
+        self._battle: Optional[AbstractBattle] = None
+        # Pool entry name of the loaded checkpoint, None outside a pool.
+        self.opponent_name: Optional[str] = None
 
-        self.model = PPO.load(checkpoint_path, device=device)
+        self._load_checkpoint()
         self.vector_builder = BrentObservationVectorBuilder()
-        self._record_mtime()
 
-    def _record_mtime(self) -> None:
-        try:
-            self._last_mtime = os.path.getmtime(self._checkpoint_path)
-        except OSError:
-            pass
+    def _load_checkpoint(self) -> None:
+        """Load weights and pool name from one read of the checkpoint file."""
+        stat = os.stat(self._checkpoint_path)
+        with open(self._checkpoint_path, "rb") as f:
+            data = io.BytesIO(f.read())
+        name = read_checkpoint_tag(data)
+        data.seek(0)
+        self.model = PPO.load(data, device=self._device)
+        self.opponent_name = name
+        self._file_signature = (stat.st_mtime_ns, stat.st_size)
 
     def _maybe_refresh(self) -> None:
-        """Reload weights if checkpoint file has been updated on disk."""
-        self._move_count += 1
-        if self._move_count % self._refresh_interval != 0:
-            return
+        """Reload if the checkpoint file changed, to a newer or an older one.
+
+        The pool's copies keep their original modification time, so an older
+        opponent arrives with an older time. Any difference means a change.
+        """
         try:
-            current_mtime = os.path.getmtime(self._checkpoint_path)
-        except OSError:
-            return
-        if current_mtime > self._last_mtime:
+            stat = os.stat(self._checkpoint_path)
+            if (stat.st_mtime_ns, stat.st_size) != self._file_signature:
+                self._load_checkpoint()
+        except Exception:
+            pass  # missing or half-written file: keep the old model, retry next battle
+
+    def _on_battle_start(self, battle: AbstractBattle) -> None:
+        """Report the previous battle, then pick up a newly assigned opponent."""
+        previous = self._battle
+        self._battle = battle
+        if previous is not None and previous.finished and self.opponent_name is not None:
+            # The battle is seen from this player's side: the agent won if we lost.
+            agent_won = None if previous.won is None else not previous.won
             try:
-                self.model = PPO.load(self._checkpoint_path, device=self._device)
-                self._last_mtime = current_mtime
-            except Exception:
-                pass  # keep old model if reload fails
+                append_result(self._checkpoint_path, self.opponent_name, agent_won)
+            except OSError as exc:
+                print(f"[SelfPlay] could not report a result: {exc}", flush=True)
+        self._maybe_refresh()
 
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         """Build obs from this battle's perspective, run policy, return order."""
-        self._maybe_refresh()
+        if self._battle is None or battle.battle_tag != self._battle.battle_tag:
+            self._on_battle_start(battle)
         try:
             obs = self.vector_builder.embed_battle(battle)
             mask = self._build_action_mask(battle)

@@ -114,12 +114,25 @@ class AdaptivePlayer(Player):
 ```
 
 ### `self_play.py`
-PPO checkpoint wrapped as a poke_env Player with periodic weight refresh.
+PPO checkpoint wrapped as a poke_env Player that reloads its checkpoint between battles.
 
 ```python
 class SelfPlayPlayer(Player):
-    # Loads PPO checkpoint, refreshes weights every 200 moves from disk
+    # At each battle start: reports the previous result to the pool, then
+    # reloads the checkpoint file if it changed
     # Uses deterministic=False for exploration during training
+```
+
+### `checkpoint_pool.py`
+Pool of past checkpoints for prioritized fictitious self-play (PFSP).
+
+```python
+class CheckpointPool:
+    # Each worker watches its own file, opponent_<i>.zip. At every eval:
+    # 1. collect_results() counts the battles that workers reported in
+    #    opponent_<i>.zip.results.jsonl
+    # 2. assign_to_workers() samples opponents by (1 - win rate)^2 and copies
+    #    them to the worker files (weight 1.0 under 5 games)
 ```
 
 ### `randbats_data.py`
