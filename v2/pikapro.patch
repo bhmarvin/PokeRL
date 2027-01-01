@@ -1,0 +1,685 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2afba68..7de7e96 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -499,6 +499,7 @@ dependencies = [
+  "pikapro-teams",
+  "pikapro-validate",
+  "pikapro-view",
++ "pokerl-core",
+  "pyo3",
+ ]
+ 
+@@ -574,6 +575,18 @@ version = "0.2.17"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+ 
++[[package]]
++name = "pokerl-core"
++version = "0.1.0"
++dependencies = [
++ "pikapro",
++ "pikapro-data",
++ "pikapro-protocol",
++ "pikapro-rl",
++ "pikapro-teams",
++ "pikapro-view",
++]
++
+ [[package]]
+ name = "portable-atomic"
+ version = "1.15.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index a3e7a93..342a72b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [workspace]
+ resolver = "3"
+-members = ["crates/pikapro-data", "crates/pikapro", "crates/pikapro-protocol", "crates/pikapro-validate", "crates/pikapro-teams", "crates/pikapro-server", "crates/pikapro-cli", "crates/pikapro-conformance", "crates/pikapro-showdown-server", "crates/pikapro-view", "crates/pikapro-rl", "crates/pikapro-py", "benches"]
++members = ["../pokerl-core", "crates/pikapro-data", "crates/pikapro", "crates/pikapro-protocol", "crates/pikapro-validate", "crates/pikapro-teams", "crates/pikapro-server", "crates/pikapro-cli", "crates/pikapro-conformance", "crates/pikapro-showdown-server", "crates/pikapro-view", "crates/pikapro-rl", "crates/pikapro-py", "benches"]
+ default-members = ["crates/pikapro-data", "crates/pikapro", "crates/pikapro-protocol", "crates/pikapro-validate", "crates/pikapro-teams", "crates/pikapro-server", "crates/pikapro-cli", "crates/pikapro-conformance", "crates/pikapro-showdown-server", "crates/pikapro-view", "crates/pikapro-rl", "benches"]
+ 
+ [workspace.package]
+diff --git a/crates/pikapro-py/Cargo.toml b/crates/pikapro-py/Cargo.toml
+index d3ab292..e50a7fd 100644
+--- a/crates/pikapro-py/Cargo.toml
++++ b/crates/pikapro-py/Cargo.toml
+@@ -29,6 +29,7 @@ pikapro-server.workspace = true
+ pikapro-teams.workspace = true
+ pikapro-validate.workspace = true
+ pikapro-view.workspace = true
++pokerl-core = { path = "../../../pokerl-core" }
+ pyo3 = { version = "0.29", optional = true }
+ numpy = { version = "0.29", optional = true }
+ 
+diff --git a/crates/pikapro-py/python/pikapro/rl/__init__.py b/crates/pikapro-py/python/pikapro/rl/__init__.py
+index 348006c..61445c0 100644
+--- a/crates/pikapro-py/python/pikapro/rl/__init__.py
++++ b/crates/pikapro-py/python/pikapro/rl/__init__.py
+@@ -97,7 +97,7 @@ BUILTIN_POLICIES = ("random", "max_base_power", "simple_heuristics")
+ OPPONENTS = [*BUILTIN_POLICIES, "external"]
+ 
+ #: The values of ``VecEnv(observation=...)``: the ``basic`` float vector.
+-OBSERVATIONS = ["basic"]
++OBSERVATIONS = ["basic", "pokerl"]
+ 
+ 
+ #: The columns of :func:`action_table`, by offset.
+diff --git a/crates/pikapro-py/src/rl.rs b/crates/pikapro-py/src/rl.rs
+index 1df32ca..4434063 100644
+--- a/crates/pikapro-py/src/rl.rs
++++ b/crates/pikapro-py/src/rl.rs
+@@ -45,14 +45,19 @@ pub(crate) struct ObsInfo {
+     pub(crate) columns: Vec<String>,
+ }
+ 
+-/// The observation named `name`: `"basic"`.
++/// The observation named `name`: `"basic"` or PokeRL's `"pokerl"`.
+ pub(crate) fn observation_arg(name: &str) -> PyResult<(Observation, ObsInfo)> {
+     match name {
+         "basic" => Ok((
+             Observation::new(Basic),
+             ObsInfo { kind: "basic".into(), size: Basic::SIZE, columns: Basic::columns() },
+         )),
+-        other => Err(err(format!("unknown observation {other:?} (names: basic)"))),
++        "pokerl" => {
++            let inputs = pokerl_core::encode::Inputs::new();
++            let columns = inputs.columns().to_vec();
++            Ok((Observation::new(inputs), ObsInfo { kind: "pokerl".into(), size: columns.len(), columns }))
++        }
++        other => Err(err(format!("unknown observation {other:?} (names: basic, pokerl)"))),
+     }
+ }
+ 
+@@ -91,6 +96,21 @@ fn _action_table<'py>(py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyDi
+     Ok(d)
+ }
+ 
++/// The fixed facts that PokeRL's model looks up by id: for `"species"` and
++/// `"moves"`, the column names and a float32 table whose row 0 is no id.
++#[pyfunction]
++fn _pokerl_statics<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
++    let d = PyDict::new(py);
++    for (name, t) in ["species", "moves"].into_iter().zip(pokerl_core::encode::statics(&pikapro_data::gen9::DEX)) {
++        let shape = vec![t.rows.len(), t.names.len()];
++        d.set_item(name, (t.names, array(py, t.rows.concat(), shape)?))?;
++    }
++    let dex = &pikapro_data::gen9::DEX;
++    d.set_item("items", dex.items.len() + 1)?;
++    d.set_item("abilities", dex.abilities.len() + 1)?;
++    Ok(d)
++}
++
+ /// A doubles target code (0 to 4) relative to the acting `slot`: 0 no
+ /// target, 1 and 2 the foes in slots 0 and 1, 3 the user itself, 4 its
+ /// ally (codes 3 and 4 are the user's side's slots, absolutely).
+@@ -1138,6 +1158,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_class::<PyVecEnv>()?;
+     m.add_class::<PyTeamPool>()?;
+     m.add_function(wrap_pyfunction!(_action_table, m)?)?;
++    m.add_function(wrap_pyfunction!(_pokerl_statics, m)?)?;
+     m.add_function(wrap_pyfunction!(relative_target, m)?)?;
+     m.add_function(wrap_pyfunction!(_cross_evaluate, m)?)?;
+     m.add_function(wrap_pyfunction!(_episode_teams, m)?)?;
+diff --git a/crates/pikapro/Cargo.toml b/crates/pikapro/Cargo.toml
+index cc12c3d..3b26993 100644
+--- a/crates/pikapro/Cargo.toml
++++ b/crates/pikapro/Cargo.toml
+@@ -13,5 +13,9 @@ categories = ["simulation", "games"]
+ [dependencies]
+ pikapro-data.workspace = true
+ 
++[features]
++# Lets a test ask the running battle what a move would roll (`probe_move`).
++probe = []
++
+ [lints]
+ workspace = true
+diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
+index ee52c2c..5e93e4f 100644
+--- a/crates/pikapro/src/battle.rs
++++ b/crates/pikapro/src/battle.rs
+@@ -339,7 +339,7 @@ impl Battle {
+     }
+ 
+     /// Recomputes the cached legal actions after the requests changed.
+-    fn refresh_legal(&mut self) {
++    pub(crate) fn refresh_legal(&mut self) {
+         // Filled in a local pair and copied in once (returned by value,
+         // each side's would be copied out of `legal_actions` and again into
+         // place).
+@@ -599,7 +599,7 @@ pub(crate) fn fixed_gender(rule: GenderRule) -> Option<Gender> {
+ /// written over `mon`, a default Pokémon (the fields not named here keep
+ /// their defaults). Always inlined into [`Battle::new`], its one caller.
+ #[inline(always)]
+-fn build_pokemon(mon: &mut PokemonState, format: &Format, set: &PokemonSet, id: u8, rng: &mut BattleRng) {
++pub(crate) fn build_pokemon(mon: &mut PokemonState, format: &Format, set: &PokemonSet, id: u8, rng: &mut BattleRng) {
+     let gender = gender(format, set, rng);
+     let dex = format.dex;
+     let species = dex.species(set.species);
+diff --git a/crates/pikapro/src/lib.rs b/crates/pikapro/src/lib.rs
+index 36e3a45..5b093b8 100644
+--- a/crates/pikapro/src/lib.rs
++++ b/crates/pikapro/src/lib.rs
+@@ -95,6 +95,7 @@ pub mod choice;
+ pub mod event;
+ pub mod format;
+ pub mod legal;
++pub mod rebuild;
+ pub mod request;
+ pub(crate) mod resolve;
+ pub mod result;
+@@ -114,6 +115,7 @@ pub use event::{BattleEvent, EventLog};
+ pub use format::{Clauses, Format, GameType, Gimmick, Gimmicks, LevelRule, Mechanics, StatSystem, TeamPreview};
+ pub use legal::LegalActions;
+ pub use pikapro_data::{Regulation, RegulationFormatKind};
++pub use rebuild::{QueuedAction, QueuedKind, Snapshot, SnapshotError};
+ pub use request::Request;
+ pub use result::{BattleResult, EndReason};
+ pub use rng::{BattleRng, Seed};
+diff --git a/crates/pikapro/src/rebuild.rs b/crates/pikapro/src/rebuild.rs
+new file mode 100644
+index 0000000..0ea48a5
+--- /dev/null
++++ b/crates/pikapro/src/rebuild.rs
+@@ -0,0 +1,339 @@
++//! Battles built from a state instead of from two teams.
++//!
++//! [`Battle::new`](crate::Battle::new) starts at turn 1 and
++//! [`Battle::fork`](crate::Battle::fork) copies a battle that exists. A
++//! search that plays as one of the players has neither: it knows what that
++//! player saw and guesses the rest. [`Snapshot`] is everything a battle at a
++//! request holds that decides what happens next; [`Battle::from_snapshot`]
++//! makes it a battle again.
++
++use core::fmt;
++
++use pikapro_data::{MoveId, SpeciesId, Stat};
++
++use crate::battle::{Battle, BattleOptions};
++use crate::event::EventLog;
++use crate::format::{Format, Gimmick};
++use crate::legal::LegalActions;
++use crate::request::Request;
++use crate::resolve;
++use crate::resolve::{Action, ActionKind, MonRef};
++use crate::rng::BattleRng;
++use crate::state::{BattleState, PokemonState, SideId};
++use crate::team::PokemonSet;
++use crate::util::StackVec;
++
++/// The actions a turn can still have to run when it stops for a switch.
++pub const MAX_QUEUED: usize = 12;
++
++/// What a queued action does ([`QueuedAction`]).
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub enum QueuedKind {
++    /// Use a move.
++    Move {
++        /// The move's slot.
++        slot: u8,
++        /// The move (Struggle and a recharge are in no slot).
++        move_id: MoveId,
++        /// Showdown's target location (1 is the foe in singles).
++        target_loc: i8,
++        /// The gimmick chosen with the move.
++        gimmick: Option<Gimmick>,
++    },
++    /// Terastallize (queued on its own before the moves).
++    Terastallize,
++    /// The charge of Focus Punch, Beak Blast, Chilly Reception, ...
++    PriorityCharge {
++        /// The move.
++        move_id: MoveId,
++        /// Its target location.
++        target_loc: i8,
++    },
++    /// The switch-in effects of a Pokémon that has just come in.
++    RunSwitch,
++}
++
++/// One action still to come in a turn that stopped for a switch.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
++pub struct QueuedAction {
++    /// Whose Pokémon acts.
++    pub side: SideId,
++    /// The Pokémon's [`PokemonState::id`](crate::state::PokemonState::id).
++    pub id: u8,
++    /// What it does.
++    pub kind: QueuedKind,
++    /// Showdown's `fractionalPriority` in tenths (Quick Claw, Stall, ...).
++    pub fractional_priority: i8,
++}
++
++impl Default for QueuedAction {
++    fn default() -> QueuedAction {
++        QueuedAction { side: SideId::P1, id: 0, kind: QueuedKind::RunSwitch, fractional_priority: 0 }
++    }
++}
++
++/// A battle stopped at a request: what decides everything that follows, and
++/// nothing else (no log, no random stream).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Snapshot {
++    /// The state.
++    pub state: BattleState,
++    /// What each side must decide.
++    pub requests: [Request; 2],
++    /// The turn stopped before it ended (a U-turn, a faint at its end).
++    pub mid_turn: bool,
++    /// The actions still to come this turn, in order.
++    pub queued: StackVec<QueuedAction, MAX_QUEUED>,
++    /// Whether the turn's end-of-turn effects are still to come.
++    pub residual: bool,
++    /// The last move used by anyone (Copycat).
++    pub last_move: Option<MoveId>,
++    /// Showdown's `effectOrder` counter.
++    pub effect_order: u16,
++    /// Work out which moves are disabled and who is trapped, as the end of a
++    /// turn does, instead of taking the state's flags. For a snapshot made
++    /// between turns from what a player saw, which doesn't show them.
++    pub settle: bool,
++}
++
++/// Why a battle can't be made into a [`Snapshot`], or the other way round.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum SnapshotError {
++    /// The battle is over, or has a choice waiting for the other side's.
++    NotAtARequest,
++    /// Something is queued that a [`QueuedAction`] can't say.
++    UnsupportedAction,
++    /// A side has no Pokémon, or an action's Pokémon isn't on its side.
++    BadTeam,
++}
++
++impl fmt::Display for SnapshotError {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.write_str(match self {
++            SnapshotError::NotAtARequest => "the battle isn't waiting at a fresh request",
++            SnapshotError::UnsupportedAction => "an action is queued that a snapshot can't hold",
++            SnapshotError::BadTeam => "a side has no Pokémon, or an action names one it doesn't have",
++        })
++    }
++}
++
++impl std::error::Error for SnapshotError {}
++
++impl Battle {
++    /// This battle at its current request, for
++    /// [`from_snapshot`](Self::from_snapshot).
++    pub fn snapshot(&self) -> Result<Snapshot, SnapshotError> {
++        if self.result.is_some() || self.pending.iter().any(Option::is_some) {
++            return Err(SnapshotError::NotAtARequest);
++        }
++        let mut queued = StackVec::new();
++        let mut residual = false;
++        for a in self.queue.as_slice() {
++            let kind = match a.kind {
++                ActionKind::Residual => {
++                    residual = true;
++                    continue;
++                }
++                ActionKind::Move { slot, move_id, target_loc, gimmick } => {
++                    QueuedKind::Move { slot, move_id, target_loc, gimmick }
++                }
++                ActionKind::Terastallize => QueuedKind::Terastallize,
++                ActionKind::PriorityChargeMove { move_id, target_loc } => {
++                    QueuedKind::PriorityCharge { move_id, target_loc }
++                }
++                ActionKind::RunSwitch => QueuedKind::RunSwitch,
++                _ => return Err(SnapshotError::UnsupportedAction),
++            };
++            let Some(MonRef { side, id }) = a.mon else { return Err(SnapshotError::UnsupportedAction) };
++            queued.push(QueuedAction { side, id, kind, fractional_priority: a.fractional_priority });
++        }
++        Ok(Snapshot {
++            state: self.state,
++            requests: [self.next_request(SideId::P1), self.next_request(SideId::P2)],
++            mid_turn: self.mid_turn,
++            queued,
++            residual,
++            last_move: self.order.last_move,
++            effect_order: self.order.effect_order,
++            settle: false,
++        })
++    }
++
++    /// A battle that goes on from `snapshot`, its randomness from `options`.
++    /// Its log starts empty.
++    ///
++    /// The state is taken as it is: one that no battle could reach is not
++    /// refused (the engine keeps to its bounds, but what it plays then means
++    /// nothing).
++    pub fn from_snapshot(
++        format: Format,
++        snapshot: &Snapshot,
++        options: BattleOptions,
++    ) -> Result<Battle, SnapshotError> {
++        for side in SideId::BOTH {
++            if snapshot.state.side(side).team.is_empty() {
++                return Err(SnapshotError::BadTeam);
++            }
++        }
++        let mut battle = Battle {
++            rng: options.rng(),
++            seed: options.seed,
++            state: snapshot.state,
++            requests: snapshot.requests,
++            pending: [None; 2],
++            log: EventLog::new(options.log_events),
++            result: None,
++            faint_queue: StackVec::new(),
++            queue: resolve::Queue::default(),
++            mid_turn: snapshot.mid_turn,
++            active_move: None,
++            order: resolve::OrderState {
++                last_move: snapshot.last_move,
++                effect_order: snapshot.effect_order,
++                ..Default::default()
++            },
++            move_state: resolve::MoveState::default(),
++            event_filter: 0,
++            prefixed_filter: 0,
++            masks_cache: resolve::events::Masks::NONE,
++            masks_cached: resolve::events::Cached::No,
++            conditions_version: 0,
++            masks_memo: resolve::events::MasksMemo::EMPTY,
++            handler_sorts: 0,
++            handler_calls: 0,
++            fresh_speeds: 0,
++            legal: [LegalActions::default(); 2],
++            format,
++        };
++        (battle.event_filter, battle.prefixed_filter) = resolve::events::filters(&battle);
++        if snapshot.settle {
++            resolve::settle(&mut battle);
++        }
++        let mut queue = resolve::Queue::default();
++        for q in snapshot.queued.iter() {
++            let mon = MonRef { side: q.side, id: q.id };
++            if battle.state.side(q.side).position_of(q.id).is_none() {
++                return Err(SnapshotError::BadTeam);
++            }
++            let kind = match q.kind {
++                QueuedKind::Move { slot, move_id, target_loc, gimmick } => {
++                    ActionKind::Move { slot, move_id, target_loc, gimmick }
++                }
++                QueuedKind::Terastallize => ActionKind::Terastallize,
++                QueuedKind::PriorityCharge { move_id, target_loc } => {
++                    ActionKind::PriorityChargeMove { move_id, target_loc }
++                }
++                QueuedKind::RunSwitch => ActionKind::RunSwitch,
++            };
++            let action = Action { fractional_priority: q.fractional_priority, ..Action::new(kind, Some(mon)) };
++            for a in resolve::resolve_action(&mut battle, action, true).iter() {
++                queue.push(*a);
++            }
++        }
++        if snapshot.residual {
++            let residual = Action::new(ActionKind::Residual, None);
++            for a in resolve::resolve_action(&mut battle, residual, true).iter() {
++                queue.push(*a);
++            }
++        }
++        battle.queue = queue;
++        // Resolving the queue may have drawn: the stream starts here.
++        battle.rng = options.rng();
++        battle.log = EventLog::new(options.log_events);
++        battle.refresh_legal();
++        Ok(battle)
++    }
++}
++
++// ---------------------------------------------------------------------------
++// Pokémon for a snapshot.
++
++/// The Pokémon `set` starts a battle as (Showdown's `Pokemon` constructor,
++/// then Zacian's and Zamazenta's `onBattleStart`).
++/// A set with no gender, of a species that can be either, is male here.
++pub fn fresh_pokemon(format: &Format, set: &PokemonSet, id: u8) -> PokemonState {
++    let mut mon = PokemonState::default();
++    let mut rng = BattleRng::new(crate::rng::Seed::Fast(0));
++    let gender = set.gender.or_else(|| crate::battle::fixed_gender(format.dex.species(set.species).gender));
++    let set = PokemonSet { gender: Some(gender.unwrap_or(crate::team::Gender::Male)), ..*set };
++    crate::battle::build_pokemon(&mut mon, format, &set, id, &mut rng);
++    crate::resolve::items::held::crown(format, &mut mon);
++    mon
++}
++
++/// Gives `mon` the forme `species` for good, as Showdown's permanent
++/// `formeChange` does (a busted Disguise, a Tera forme, a crowned Zacian):
++/// its species, types, stats and maximum HP. HP, ability and item stay.
++pub fn permanent_forme(dex: &pikapro_data::Dex, mon: &mut PokemonState, species: SpeciesId) {
++    mon.change_species(dex, species);
++    let data = dex.species(species);
++    mon.base_species = species;
++    mon.base_types = data.types;
++    mon.species_types = data.types;
++    for stat in [Stat::Atk, Stat::Def, Stat::SpA, Stat::SpD, Stat::Spe] {
++        mon.set_stats[stat] = mon.stats[stat];
++    }
++    let max = data.max_hp.unwrap_or_else(|| {
++        crate::stats::calc_stat(
++            Stat::Hp,
++            data.base_stats[Stat::Hp],
++            mon.ivs[Stat::Hp],
++            mon.evs[Stat::Hp],
++            mon.level,
++            mon.nature,
++        )
++    });
++    mon.stats[Stat::Hp] = max;
++    mon.set_stats[Stat::Hp] = max;
++}
++
++// ---------------------------------------------------------------------------
++// Asking the running battle about damage, to test a calculator against it.
++
++/// One damage roll of a probed move.
++#[cfg(feature = "probe")]
++#[derive(Clone, Copy, Debug)]
++pub struct ProbeRoll {
++    /// The move that rolled (one another move called, maybe).
++    pub move_id: MoveId,
++    /// Which of its hits, from 1.
++    pub hit: u8,
++    /// The damage, before the target's HP caps it.
++    pub damage: u32,
++    /// It was a critical hit.
++    pub crit: bool,
++}
++
++#[cfg(feature = "probe")]
++thread_local! {
++    static ROLLS: core::cell::RefCell<Vec<ProbeRoll>> = const { core::cell::RefCell::new(Vec::new()) };
++}
++
++#[cfg(feature = "probe")]
++pub(crate) fn record_roll(roll: ProbeRoll) {
++    ROLLS.with_borrow_mut(|r| r.push(roll));
++}
++
++#[cfg(feature = "probe")]
++impl Battle {
++    /// Terastallizes `side`'s active Pokémon on the spot.
++    pub fn probe_tera(&mut self, side: SideId) {
++        resolve::tera::terastallize(self, crate::state::Position::new(side, 0));
++    }
++
++    /// The Speed of `side`'s active Pokémon as the turn order counts it,
++    /// Trick Room aside.
++    pub fn probe_speed(&mut self, side: SideId) -> u32 {
++        resolve::events::get_stat(self, crate::state::Position::new(side, 0), Stat::Spe, false, false)
++    }
++
++    /// Has `side`'s active Pokémon use `move_id` on the one opposite, out of
++    /// turn, and returns every damage roll it made. The battle is good for
++    /// nothing else afterwards: probe a fork.
++    pub fn probe_move(&mut self, side: SideId, move_id: MoveId) -> Vec<ProbeRoll> {
++        ROLLS.with_borrow_mut(Vec::clear);
++        let (user, target) = (crate::state::Position::new(side, 0), crate::state::Position::new(side.foe(), 0));
++        resolve::probe_use_move(self, user, move_id, target);
++        ROLLS.with_borrow_mut(core::mem::take)
++    }
++}
+diff --git a/crates/pikapro/src/resolve/items/held.rs b/crates/pikapro/src/resolve/items/held.rs
+index cb07f71..00fd1ba 100644
+--- a/crates/pikapro/src/resolve/items/held.rs
++++ b/crates/pikapro/src/resolve/items/held.rs
+@@ -709,37 +709,41 @@ pub(crate) fn battle_start(battle: &mut Battle) {
+     use crate::state::SideId;
+     for side in SideId::BOTH {
+         for index in 0..battle.state.side(side).team.len() {
+-            let m = &battle.state.side(side).team[index];
+-            let (crowned, blade) = match (m.species, m.item) {
+-                (species::ZACIAN, Some(i::RUSTED_SWORD)) => (species::ZACIAN_CROWNED, moves::BEHEMOTH_BLADE),
+-                (species::ZAMAZENTA, Some(i::RUSTED_SHIELD)) => (species::ZAMAZENTA_CROWNED, moves::BEHEMOTH_BASH),
+-                _ => continue,
+-            };
+-            let pos = Position::new(side, index as u8);
+-            crate::resolve::forme::set_species(battle, pos, crowned);
+-            let dex = battle.format.dex;
+-            let data = dex.species(crowned);
+-            let pp = crate::battle::boosted_pp(battle.format.mechanics, dex.move_(blade).pp);
+-            let m = &mut battle.state.side_mut(side).team[index];
+-            m.base_species = crowned;
+-            m.base_types = data.types;
+-            // `setSpecies`: `apparentType` is the crowned forme's types.
+-            m.species_types = data.types;
+-            m.volatile_counters.apparent_types = None;
+-            m.volatile_counters.types = None;
+-            crate::resolve::manipulation::refresh_types(m);
+-            m.set_stats = m.stats;
+-            m.ability = data.abilities.primary;
+-            m.base_ability = m.ability;
+-            if let Some(slot) = m.moves.iter_mut().find(|s| s.id == moves::IRON_HEAD) {
+-                *slot = crate::state::MoveSlot { id: blade, pp, max_pp: pp, disabled: false, target: None };
++            if crown(&battle.format, &mut battle.state.side_mut(side).team[index]) {
++                let ability = battle.state.side(side).team[index].ability;
++                events::note_held(battle, Some(ability), None);
+             }
+-            let ability = m.ability;
+-            events::note_held(battle, Some(ability), None);
+         }
+     }
+ }
+ 
++/// [`battle_start`] for one Pokémon: whether it was crowned.
++pub(crate) fn crown(format: &crate::format::Format, m: &mut PokemonState) -> bool {
++    let (crowned, blade) = match (m.species, m.item) {
++        (species::ZACIAN, Some(i::RUSTED_SWORD)) => (species::ZACIAN_CROWNED, moves::BEHEMOTH_BLADE),
++        (species::ZAMAZENTA, Some(i::RUSTED_SHIELD)) => (species::ZAMAZENTA_CROWNED, moves::BEHEMOTH_BASH),
++        _ => return false,
++    };
++    let dex = format.dex;
++    m.change_species(dex, crowned);
++    let data = dex.species(crowned);
++    let pp = crate::battle::boosted_pp(format.mechanics, dex.move_(blade).pp);
++    m.base_species = crowned;
++    m.base_types = data.types;
++    // `setSpecies`: `apparentType` is the crowned forme's types.
++    m.species_types = data.types;
++    m.volatile_counters.apparent_types = None;
++    m.volatile_counters.types = None;
++    crate::resolve::manipulation::refresh_types(m);
++    m.set_stats = m.stats;
++    m.ability = data.abilities.primary;
++    m.base_ability = m.ability;
++    if let Some(slot) = m.moves.iter_mut().find(|s| s.id == moves::IRON_HEAD) {
++        *slot = crate::state::MoveSlot { id: blade, pp, max_pp: pp, disabled: false, target: None };
++    }
++    true
++}
++
+ // ---------------------------------------------------------------------------
+ // Items checked at their call sites.
+ 
+diff --git a/crates/pikapro/src/resolve/mod.rs b/crates/pikapro/src/resolve/mod.rs
+index fa181f5..e67dac1 100644
+--- a/crates/pikapro/src/resolve/mod.rs
++++ b/crates/pikapro/src/resolve/mod.rs
+@@ -82,7 +82,7 @@ pub(crate) use field::{gravity, grounded};
+ pub(crate) use multiturn::locked_move;
+ 
+ pub(crate) use order::OrderState;
+-pub(crate) use queue::Queue;
++pub(crate) use queue::{Action, ActionKind, MonRef, Queue, resolve_action};
+ pub(crate) use switching::queued_switch_ins;
+ 
+ use pikapro_data::gen9::moves as move_ids;
+@@ -97,7 +97,6 @@ use crate::request::Request;
+ use crate::result::{BattleResult, EndReason};
+ use crate::state::{MAX_ACTIVE, Position, SideId};
+ use crate::util::StackVec;
+-use queue::{Action, ActionKind, MonRef};
+ 
+ /// Queues the `start` action. With team preview the battle then waits for
+ /// team choices; otherwise leads are sent out right away (Showdown's
+@@ -1432,6 +1431,23 @@ pub(crate) fn end(battle: &mut Battle, winner: Option<SideId>, reason: EndReason
+     battle.result = Some(BattleResult { winner, reason, turns: battle.state.turn });
+ }
+ 
++/// What [`next_turn`] works out about the Pokémon on the field from the rest
++/// of the state (speeds, disabled moves, traps), for a state that was put
++/// together ([`crate::rebuild`]) rather than played to.
++pub(crate) fn settle(battle: &mut Battle) {
++    update_speed(battle);
++    for side in SideId::BOTH {
++        for slot in 0..battle.format.active_per_side() {
++            let pos = Position::new(side, slot as u8);
++            volatiles::disable_moves(battle, pos);
++            if battle.state.at(pos).is_some() {
++                conditions::trap_pokemon_event(battle, pos);
++            }
++        }
++    }
++    field::end_turn(battle);
++}
++
+ /// Showdown's `endTurn`.
+ fn next_turn(battle: &mut Battle) {
+     battle.state.turn += 1;
+@@ -1514,3 +1530,20 @@ mod hp_fraction_tests {
+         assert_eq!(hp_fraction(0, 1, 8), 0);
+     }
+ }
++
++/// [`moves::use_move`] on the one opposite, for `rebuild.rs`'s probe.
++#[cfg(feature = "probe")]
++pub(crate) fn probe_use_move(battle: &mut Battle, user: Position, move_id: pikapro_data::MoveId, target: Position) {
++    let data = *battle.format.dex.move_(move_id);
++    abilities::misc::begin_move_action(battle, user, move_id);
++    let mut priority = data.priority + power::modify_priority(battle, user, move_id);
++    let event = pikapro_data::Event::ModifyPriority;
++    let relay = events::Relay::Num(priority as i32);
++    if let events::Relay::Num(n) = events::move_event(battle, event, user, Some(target), move_id, &data, relay) {
++        priority = n as i8;
++    }
++    battle.active_move = Some((user, move_id));
++    order::set_active_move(battle, move_id, None, Some(priority));
++    battle.move_state.active_target = Some(target);
++    moves::use_move(battle, user, move_id, &data, Some(target), None);
++}
+diff --git a/crates/pikapro/src/resolve/moves.rs b/crates/pikapro/src/resolve/moves.rs
+index 1161087..213b70b 100644
+--- a/crates/pikapro/src/resolve/moves.rs
++++ b/crates/pikapro/src/resolve/moves.rs
+@@ -1596,9 +1596,15 @@ pub(super) fn roll_damage(
+ ) -> Option<u32> {
+     // The damage calculation's handlers add or remove no effects: its
+     // events share one set of masks.
+-    events::with_cached_masks(battle, events::Target::Pokemon(target), Some(pos), |battle| {
++    let damage = events::with_cached_masks(battle, events::Target::Pokemon(target), Some(pos), |battle| {
+         roll_damage_inner(battle, pos, target, move_id, data, spread, typeless, hit)
+-    })
++    });
++    #[cfg(feature = "probe")]
++    if let Some(damage) = damage {
++        let crit = battle.move_state.hit_data_mut(target).crit;
++        crate::rebuild::record_roll(crate::rebuild::ProbeRoll { move_id, hit, damage, crit });
++    }
++    damage
+ }
+ 
+ #[expect(clippy::too_many_arguments, reason = "mirrors getDamage's inputs")]
