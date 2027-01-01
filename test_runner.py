@@ -439,6 +439,7 @@ def build_test_agent() -> BrentsRLAgent:
     agent._prev_opp_alive = set()
     agent._just_switched = False
     agent._switched_from_types = None
+    agent._replay_logging = False
     agent.reward_computing_helper = lambda battle, **kwargs: 0.0
     return agent
 
