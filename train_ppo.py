@@ -5,7 +5,7 @@ import os
 import tempfile
 import time
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -478,6 +478,18 @@ class PokeEnvEvalCallback(BaseCallback):
         return True
 
 
+def linear_anneal(base_lr: float, final_fraction: float = 0.1) -> Callable[[float], float]:
+    """Learning rate that falls linearly from base_lr to final_fraction * base_lr.
+
+    Stable-Baselines3 calls schedules with the progress *remaining*, which
+    starts at 1.0 and ends at 0.0.
+    """
+    def schedule(progress_remaining: float) -> float:
+        return base_lr * (final_fraction + (1.0 - final_fraction) * progress_remaining)
+
+    return schedule
+
+
 def build_model(args: argparse.Namespace, env: Monitor, run_name: str = "") -> PPO:
     tb_log_dir = os.path.join(args.output_dir, "logs", run_name) if run_name else os.path.join(args.output_dir, "logs")
 
@@ -503,13 +515,10 @@ def build_model(args: argparse.Namespace, env: Monitor, run_name: str = "") -> P
         print(f"  ent_coef overridden to {args.ent_coef}")
         return model
 
-    base_lr = args.learning_rate
-    lr_schedule = lambda progress: base_lr * (1.0 - 0.9 * progress)
-
     return algo_cls(
         policy_cls,
         env,
-        learning_rate=lr_schedule,
+        learning_rate=linear_anneal(args.learning_rate),
         n_steps=4096,
         batch_size=512,
         gamma=0.99,
