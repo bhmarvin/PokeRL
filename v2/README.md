@@ -9,6 +9,8 @@ A new start for PokeRL's training, on [pikapro](https://github.com/spedr/pikapro
 | Chances of a foe's hidden moves, item, ability and Tera type | `pokerl-core/src/sets.rs` |
 | The model's inputs (1,612 numbers) | `pokerl-core/src/encode.rs` |
 | The model and self-play training | `pokerl/model.py`, `pokerl/train.py` |
+| Guesses whole worlds that fit what a player has seen, and plays pairs of moves out in them | `pokerl-core/src/worlds.rs`, `search.rs` |
+| The search, which looks one turn ahead before each move | `pokerl/search.py` |
 | What we change in pikapro | `pikapro.patch`, on commit `bd86e07` |
 
 ## Setup
@@ -21,7 +23,7 @@ pip install ./v2/.pikapro/crates/pikapro-py
 python v2/pokerl/train.py --minutes 10 --kind both --out runs/both
 ```
 
-Add `--device cuda --battles 2048` or so on a GPU; neither that nor Windows has been tried yet.
+Add `--device cuda --battles 2048` or so on a GPU; neither that nor Windows has been tried yet. To pick a model size, `python v2/pokerl/train.py --speed 128 256 384 512 --device cuda --battles 1024` trains each width for a minute and prints its speed and memory.
 
 After changing something in `v2/.pikapro`, run `python v2/setup_pikapro.py --save` to put it in the patch.
 
@@ -34,6 +36,7 @@ cargo test --release -p pokerl-core --features probe
 cargo run --release -p pokerl-core --bin exact 3000 50000
 cargo run --release -p pokerl-core --features probe --bin damage_check 30000 50000
 cargo run --release -p pokerl-core --bin belief_check 1000
+cargo run --release -p pokerl-core --bin worlds 50
 ```
 
 **Rebuilt battles** (`exact`). At every decision of random games, the battle is rebuilt from one player's view plus the true hidden facts, then both are played to the end with the same dice. They must match event for event.
@@ -94,3 +97,27 @@ What this does and doesn't show:
 * It's one seed each. The gap between features and embeddings is too large to be luck; the one between features and both may not be.
 * Beating the random bot is a low bar. Untrained, two of the three already won about 80% against it, because they prefer attacking to switching.
 * The bots are pikapro's own. Nothing here has played on Showdown.
+
+## The search
+
+```
+python v2/pokerl/search.py runs/v2/model.pt --games 1000 --plain
+python v2/pokerl/search.py runs/v2/model.pt --time 200
+```
+
+Before each move it:
+
+1. guesses 8 worlds: whole battles that fit what the player has seen, with the foe's unseen Pokémon, sets and exact HP filled in;
+2. asks the network, in each world, what the foe would likely do from its own side;
+3. plays the player's 6 likeliest actions against the foe's 4 likeliest in the engine;
+4. lets the network score where each pair leads, from what the player would see there;
+5. moves the network's own choice toward the actions that did well. `--trust` says how far.
+
+It looks only one turn ahead, and it believes the foe plays like the network.
+
+**It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Two tests (`cargo test`) hold it to that:
+
+* The foe's whole hidden side is swapped for another that fits the same log: sets, unseen Pokémon, exact HP, counters, dice and the move it has already chosen. Every number the search reads stays the same, bit for bit, at 109 decisions of 12 games. The foe's own view did change at all 109.
+* The same battle with the foe's bench in another order reads the same at 84 decisions, over 57 switches of the foe. The engine's log carries each Pokémon's place in its team, which a player never sees.
+
+**The guesses fit** (`worlds`): 19,048 of 19,056 worlds at 2,382 decisions, and one decision had none, where the network's own move is played. A world takes 60 µs to make and a pair of moves 27 µs to play, on one core.

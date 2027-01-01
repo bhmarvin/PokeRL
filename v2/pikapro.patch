@@ -66,6 +66,210 @@ index 348006c..61445c0 100644
  
  
  #: The columns of :func:`action_table`, by offset.
+diff --git a/crates/pikapro-py/src/lib.rs b/crates/pikapro-py/src/lib.rs
+index cc77b87..c902ec2 100644
+--- a/crates/pikapro-py/src/lib.rs
++++ b/crates/pikapro-py/src/lib.rs
+@@ -26,6 +26,8 @@ pub mod volatiles;
+ 
+ pub use pikapro_rl::{arrays, pool, space, teams};
+ 
++#[cfg(feature = "python")]
++mod pokerl;
+ #[cfg(feature = "python")]
+ mod python;
+ #[cfg(feature = "python")]
+diff --git a/crates/pikapro-py/src/pokerl.rs b/crates/pikapro-py/src/pokerl.rs
+new file mode 100644
+index 0000000..221c343
+--- /dev/null
++++ b/crates/pikapro-py/src/pokerl.rs
+@@ -0,0 +1,173 @@
++//! PokeRL's search arena for Python (`pokerl_core::search`), as `_Arena`.
++//! Its users are `v2/pokerl/search.py` and its tests.
++
++use numpy::{PyReadonlyArray1, PyUntypedArrayMethods};
++use pyo3::prelude::*;
++
++use pikapro::SideId;
++use pokerl_core::search::{ACTIONS, Arena, Led, Play};
++
++use crate::python::err;
++use crate::rl::array;
++
++/// Battles for a search to play. A seat is `2 * game + side`.
++#[pyclass(name = "_Arena", module = "pikapro._pikapro")]
++struct PyArena {
++    arena: Arena,
++}
++
++fn seats(arena: &Arena, who: &[i64]) -> PyResult<Vec<usize>> {
++    who.iter()
++        .map(|&k| {
++            let seat = usize::try_from(k).ok().filter(|&s| s < 2 * arena.games.len());
++            let seat = seat.ok_or_else(|| err(format!("there is no seat {k}")))?;
++            if arena.games[seat / 2].asks(SideId::BOTH[seat % 2]) { Ok(seat) } else { Err(err(format!("seat {k} isn't asked"))) }
++        })
++        .collect()
++}
++
++#[pymethods]
++impl PyArena {
++    #[new]
++    fn new(py: Python<'_>, seeds: Vec<u64>, threads: usize) -> PyArena {
++        PyArena { arena: py.detach(|| Arena::new(&seeds, threads)) }
++    }
++
++    /// Values per observation.
++    #[getter]
++    fn size(&self) -> usize {
++        self.arena.size()
++    }
++
++    /// The observations `[seats, size]` and masks `[seats, 15]`; a seat
++    /// without an allowed action has nothing to decide.
++    fn observe<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let n = 2 * self.arena.games.len();
++        let (mut obs, mut masks) = (vec![0.0f32; n * self.arena.size()], vec![false; n * ACTIONS]);
++        py.detach(|| self.arena.observe(&mut obs, &mut masks));
++        Ok((array(py, obs, vec![n, self.arena.size()])?, array(py, masks, vec![n, ACTIONS])?))
++    }
++
++    /// Each game's state: 1 the first side won, -1 the second, 0 a tie, 2
++    /// not over.
++    fn results<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
++        let r: Vec<i64> = self
++            .arena
++            .games
++            .iter()
++            .map(|g| match g.winner() {
++                None => 2,
++                Some(None) => 0,
++                Some(Some(SideId::P1)) => 1,
++                Some(Some(SideId::P2)) => -1,
++            })
++            .collect();
++        let n = r.len();
++        array(py, r, vec![n])
++    }
++
++    /// Turns played, choices refused for a hidden trap or block, and
++    /// choices that were not allowed (a mistake), over all games.
++    fn counts(&self) -> (u64, u64, u64) {
++        self.arena.games.iter().fold((0, 0, 0), |x, g| {
++            (x.0 + u64::from(g.turn()), x.1 + u64::from(g.refused), x.2 + u64::from(g.illegal))
++        })
++    }
++
++    /// What the built-in bot `name` does in the seats `who`.
++    fn ask<'py>(&mut self, py: Python<'py>, who: PyReadonlyArray1<'py, i64>, name: &str) -> PyResult<Bound<'py, PyAny>> {
++        let who = seats(&self.arena, who.as_slice()?)?;
++        let policy = pikapro_rl::session::policy_by_name(name).map_err(|e| err(e.to_string()))?;
++        let actions = py.detach(|| self.arena.ask(&who, &*policy));
++        let n = who.len();
++        array(py, actions.into_iter().map(|a| a.map_or(-1, |a| a as i64)).collect(), vec![n])
++    }
++
++    /// Every game's next step; `actions` has one for each seat (any where
++    /// the seat isn't asked).
++    fn step(&mut self, py: Python<'_>, actions: PyReadonlyArray1<'_, i64>) -> PyResult<()> {
++        let a: Vec<Option<usize>> = actions.as_slice()?.iter().map(|&a| usize::try_from(a).ok()).collect();
++        if a.len() != 2 * self.arena.games.len() {
++            return Err(err("an action for each seat".into()));
++        }
++        py.detach(|| self.arena.step(&a));
++        Ok(())
++    }
++
++    /// Guesses `worlds` worlds for each decision of the seats `who`.
++    /// Returns what the foe sees in each, `[who, worlds, size]`, and its
++    /// masks, whether it has a choice there, and which worlds were found.
++    #[allow(clippy::type_complexity)]
++    fn look<'py>(
++        &mut self,
++        py: Python<'py>,
++        who: PyReadonlyArray1<'py, i64>,
++        seeds: Vec<u64>,
++        worlds: usize,
++    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let who = seats(&self.arena, who.as_slice()?)?;
++        if seeds.len() != who.len() || worlds == 0 {
++            return Err(err("a seed for each seat, and at least one world".into()));
++        }
++        let (n, size) = (who.len(), self.arena.size());
++        let m = n * worlds;
++        let (mut obs, mut masks, mut asked) = (vec![0.0f32; m * size], vec![false; m * ACTIONS], vec![false; m]);
++        let fits = py.detach(|| self.arena.look(&who, &seeds, worlds, &mut obs, &mut masks, &mut asked));
++        Ok((
++            array(py, obs, vec![n, worlds, size])?,
++            array(py, masks, vec![n, worlds, ACTIONS])?,
++            array(py, asked, vec![n, worlds])?,
++            array(py, fits, vec![n, worlds])?,
++        ))
++    }
++
++    /// Plays out pairs of actions after [`look`](PyArena::look): `look` and
++    /// `world` say where, `foe` is negative where it has no choice. Returns
++    /// what the player sees then `[plays, size]`, how each went (0 goes on,
++    /// 1 over, 2 not possible in that world) and the result of those over.
++    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
++    fn play_out<'py>(
++        &self,
++        py: Python<'py>,
++        look: PyReadonlyArray1<'py, i64>,
++        world: PyReadonlyArray1<'py, i64>,
++        mine: PyReadonlyArray1<'py, i64>,
++        foe: PyReadonlyArray1<'py, i64>,
++        dice: PyReadonlyArray1<'py, i64>,
++    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let n = look.len();
++        if [world.len(), mine.len(), foe.len(), dice.len()] != [n; 4] {
++            return Err(err("arrays of one length".into()));
++        }
++        let (look, world, mine) = (look.as_slice()?, world.as_slice()?, mine.as_slice()?);
++        let (foe, dice) = (foe.as_slice()?, dice.as_slice()?);
++        let plays: Vec<Play> = (0..n)
++            .map(|k| {
++                let p = Play {
++                    look: look[k] as usize,
++                    world: world[k] as usize,
++                    mine: mine[k] as usize,
++                    foe: usize::try_from(foe[k]).ok(),
++                    dice: dice[k] as u64,
++                };
++                let there = self.arena.looks.get(p.look).is_some_and(|l| p.world < l.worlds.len());
++                if there { Ok(p) } else { Err(err(format!("play {k} has no such look or world"))) }
++            })
++            .collect::<PyResult<_>>()?;
++        let mut obs = vec![0.0f32; n * self.arena.size()];
++        let led = py.detach(|| self.arena.play_out(&plays, &mut obs));
++        let (mut how, mut won) = (vec![0i64; n], vec![0.0f32; n]);
++        for (k, l) in led.iter().enumerate() {
++            match l {
++                Led::On => {}
++                Led::Over(x) => (how[k], won[k]) = (1, *x),
++                Led::Refused => how[k] = 2,
++            }
++        }
++        Ok((array(py, obs, vec![n, self.arena.size()])?, array(py, how, vec![n])?, array(py, won, vec![n])?))
++    }
++}
++
++pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
++    m.add_class::<PyArena>()
++}
+diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
+index 7e75729..0ae18c5 100644
+--- a/crates/pikapro-py/src/python.rs
++++ b/crates/pikapro-py/src/python.rs
+@@ -2257,6 +2257,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add("REQUEST_CODES", arrays::REQUEST_CODES.to_vec())?;
+     m.add("VOLATILE_NAMES", crate::volatiles::volatile_names())?;
+     crate::rl::register(m)?;
++    crate::pokerl::register(m)?;
+     crate::view::register(m)?;
+     crate::session::register(m)?;
+     Ok(())
 diff --git a/crates/pikapro-py/src/rl.rs b/crates/pikapro-py/src/rl.rs
 index 1df32ca..4434063 100644
 --- a/crates/pikapro-py/src/rl.rs

@@ -6,6 +6,11 @@ The model plays both sides of every battle and learns from both. Every
 ``--every`` minutes it plays pikapro's built-in bots, and the results go to
 ``log.jsonl`` next to the checkpoint. ``--against a.pt b.pt`` plays saved
 models against each other.
+
+``--speed 128 256 512`` times training for models of those widths, a minute
+each, and plays no bots: use it to pick a size for your graphics card.
+
+    python v2/pokerl/train.py --speed 128 256 384 512 --device cuda --battles 1024
 """
 
 from __future__ import annotations
@@ -36,7 +41,8 @@ def versus(model: Model, other, games: int, seed: int = 10_000_019) -> dict:
     return {"win_rate": round(r.win_rate, 4), "low": round(low, 4), "high": round(high, 4), "games": r.games, "errors": r.errors}
 
 
-def train(args) -> None:
+def train(args) -> dict:
+    """Trains a model; returns how fast that went."""
     torch.manual_seed(args.seed)
     torch.set_num_threads(args.threads)
     out = Path(args.out)
@@ -75,6 +81,7 @@ def train(args) -> None:
     started = last_check = time.time()
     spent = 0.0  # on the checks
     decisions = games = updates = 0
+    warm = None  # when the first update was done, and the decisions by then
     while True:
         minutes = (time.time() - started - spent) / 60
         part = min(minutes / args.minutes, 1.0)
@@ -82,7 +89,7 @@ def train(args) -> None:
             at = time.time()
             save(model, str(out / "model.pt"))
             n = args.games if part >= 1 else args.games // 5
-            results = {bot: versus(model, bot, n) for bot in BOTS}
+            results = {bot: versus(model, bot, n) for bot in BOTS if n > 1}
             note(minutes=round(minutes, 2), updates=updates, decisions=decisions, games=games, against=results)
             last_check = time.time()
             spent += last_check - at
@@ -113,10 +120,13 @@ def train(args) -> None:
             ahead = torch.where(over[t], torch.zeros_like(ahead), ahead)
             gains[t] = ahead
         goals = gains + values[:T]
-        pick = (asked[:T] & ~over[:T]).flatten().nonzero()[:, 0]
-        decisions += len(pick)
+        # The value learns from every position, also where only the foe has
+        # something to decide: a search asks about those too.
+        pick = (~over[:T]).flatten().nonzero()[:, 0]
+        mine = asked[:T] & ~over[:T]
+        decisions += int(mine.sum())
         games += int(over[1:].sum()) // 2
-        flat = [x.flatten(0, 1) for x in (obs, masks, actions, chance, gains, goals)]
+        flat = [x.flatten(0, 1) for x in (obs, masks, actions, chance, gains, goals, mine.float())]
 
         model.train()
         sums = np.zeros(4)
@@ -124,21 +134,24 @@ def train(args) -> None:
         stop = False
         for _ in range(args.epochs):
             for b in pick[torch.randperm(len(pick), device=device)].split(args.batch):
-                x, m, a, old, gain, goal = (f[b] for f in flat)
+                x, m, a, old, gain, goal, own = (f[b] for f in flat)
                 scores, v = model(x)
                 logp = masked(scores, m)
                 new = logp.gather(1, a[:, None])[:, 0]
                 ratio = (new - old).exp()
-                gain = (gain - gain.mean()) / (gain.std() + 1e-8)
-                policy = -torch.min(gain * ratio, gain * ratio.clamp(1 - args.clip, 1 + args.clip)).mean()
+                share = own / own.sum().clamp(min=1)  # of the decisions
+                center = (gain * share).sum()
+                spread = ((gain - center).square() * share).sum().sqrt()
+                gain = (gain - center) / (spread + 1e-8)
+                policy = -(torch.min(gain * ratio, gain * ratio.clamp(1 - args.clip, 1 + args.clip)) * share).sum()
                 error = (v - goal).square().mean()
-                entropy = -(logp.exp() * logp).sum(-1).mean()
+                entropy = -((logp.exp() * logp).sum(-1) * share).sum()
                 loss = policy + 0.5 * error - args.entropy * (1 - 0.8 * part) * entropy
                 optimizer.zero_grad()
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 optimizer.step()
-                moved = float((ratio.detach() - 1 - (new - old).detach()).mean())
+                moved = float(((ratio - 1 - (new - old)).detach() * share).sum())
                 sums += [x.item() for x in (policy, error, entropy)] + [moved]
                 batches += 1
                 if moved > args.kl:
@@ -147,9 +160,16 @@ def train(args) -> None:
             if stop:
                 break
         updates += 1
+        warm = warm or (time.time() - spent, decisions)
         if updates % 10 == 0:
             p, e, h, kl = sums / batches
             note(update=updates, minutes=round(minutes, 2), decisions=decisions, games=games, value_error=round(e, 4), entropy=round(h, 3), kl=round(kl, 4))
+    seconds = time.time() - spent - warm[0]
+    speed = {"width": args.width, "parameters": sum(p.numel() for p in model.parameters()),
+             "decisions_per_second": round((decisions - warm[1]) / seconds) if updates > 1 else None}
+    if device.startswith("cuda"):
+        speed["peak_gpu_gb"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+    return speed
 
 
 def main() -> None:
@@ -174,9 +194,19 @@ def main() -> None:
     p.add_argument("--device", default="cpu")
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--against", nargs="+", help="saved models to play against each other")
+    p.add_argument("--speed", nargs="+", type=int, metavar="WIDTH", help="time models of these widths")
     args = p.parse_args()
+    if args.speed:
+        rows = []
+        for width in args.speed:
+            if args.device.startswith("cuda"):
+                torch.cuda.reset_peak_memory_stats()
+            rows.append(train(argparse.Namespace(**{**vars(args), "width": width, "minutes": 1, "every": 1e9, "games": 0})))
+        print("\n".join(json.dumps(r) for r in rows), flush=True)
+        return
     if not args.against:
-        return train(args)
+        train(args)
+        return
     models = [load(path, args.device) for path in args.against]
     for i, a in enumerate(models):
         for j in range(i + 1, len(models)):
