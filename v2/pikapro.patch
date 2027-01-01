@@ -1,8 +1,16 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 2afba68..b023637 100644
+index 2afba68..7de7e96 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -574,6 +574,18 @@ version = "0.2.17"
+@@ -499,6 +499,7 @@ dependencies = [
+  "pikapro-teams",
+  "pikapro-validate",
+  "pikapro-view",
++ "pokerl-core",
+  "pyo3",
+ ]
+ 
+@@ -574,6 +575,18 @@ version = "0.2.17"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
  
@@ -33,6 +41,87 @@ index a3e7a93..342a72b 100644
  default-members = ["crates/pikapro-data", "crates/pikapro", "crates/pikapro-protocol", "crates/pikapro-validate", "crates/pikapro-teams", "crates/pikapro-server", "crates/pikapro-cli", "crates/pikapro-conformance", "crates/pikapro-showdown-server", "crates/pikapro-view", "crates/pikapro-rl", "benches"]
  
  [workspace.package]
+diff --git a/crates/pikapro-py/Cargo.toml b/crates/pikapro-py/Cargo.toml
+index d3ab292..e50a7fd 100644
+--- a/crates/pikapro-py/Cargo.toml
++++ b/crates/pikapro-py/Cargo.toml
+@@ -29,6 +29,7 @@ pikapro-server.workspace = true
+ pikapro-teams.workspace = true
+ pikapro-validate.workspace = true
+ pikapro-view.workspace = true
++pokerl-core = { path = "../../../pokerl-core" }
+ pyo3 = { version = "0.29", optional = true }
+ numpy = { version = "0.29", optional = true }
+ 
+diff --git a/crates/pikapro-py/python/pikapro/rl/__init__.py b/crates/pikapro-py/python/pikapro/rl/__init__.py
+index 348006c..61445c0 100644
+--- a/crates/pikapro-py/python/pikapro/rl/__init__.py
++++ b/crates/pikapro-py/python/pikapro/rl/__init__.py
+@@ -97,7 +97,7 @@ BUILTIN_POLICIES = ("random", "max_base_power", "simple_heuristics")
+ OPPONENTS = [*BUILTIN_POLICIES, "external"]
+ 
+ #: The values of ``VecEnv(observation=...)``: the ``basic`` float vector.
+-OBSERVATIONS = ["basic"]
++OBSERVATIONS = ["basic", "pokerl"]
+ 
+ 
+ #: The columns of :func:`action_table`, by offset.
+diff --git a/crates/pikapro-py/src/rl.rs b/crates/pikapro-py/src/rl.rs
+index 1df32ca..4434063 100644
+--- a/crates/pikapro-py/src/rl.rs
++++ b/crates/pikapro-py/src/rl.rs
+@@ -45,14 +45,19 @@ pub(crate) struct ObsInfo {
+     pub(crate) columns: Vec<String>,
+ }
+ 
+-/// The observation named `name`: `"basic"`.
++/// The observation named `name`: `"basic"` or PokeRL's `"pokerl"`.
+ pub(crate) fn observation_arg(name: &str) -> PyResult<(Observation, ObsInfo)> {
+     match name {
+         "basic" => Ok((
+             Observation::new(Basic),
+             ObsInfo { kind: "basic".into(), size: Basic::SIZE, columns: Basic::columns() },
+         )),
+-        other => Err(err(format!("unknown observation {other:?} (names: basic)"))),
++        "pokerl" => {
++            let inputs = pokerl_core::encode::Inputs::new();
++            let columns = inputs.columns().to_vec();
++            Ok((Observation::new(inputs), ObsInfo { kind: "pokerl".into(), size: columns.len(), columns }))
++        }
++        other => Err(err(format!("unknown observation {other:?} (names: basic, pokerl)"))),
+     }
+ }
+ 
+@@ -91,6 +96,21 @@ fn _action_table<'py>(py: Python<'py>, format: &str) -> PyResult<Bound<'py, PyDi
+     Ok(d)
+ }
+ 
++/// The fixed facts that PokeRL's model looks up by id: for `"species"` and
++/// `"moves"`, the column names and a float32 table whose row 0 is no id.
++#[pyfunction]
++fn _pokerl_statics<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
++    let d = PyDict::new(py);
++    for (name, t) in ["species", "moves"].into_iter().zip(pokerl_core::encode::statics(&pikapro_data::gen9::DEX)) {
++        let shape = vec![t.rows.len(), t.names.len()];
++        d.set_item(name, (t.names, array(py, t.rows.concat(), shape)?))?;
++    }
++    let dex = &pikapro_data::gen9::DEX;
++    d.set_item("items", dex.items.len() + 1)?;
++    d.set_item("abilities", dex.abilities.len() + 1)?;
++    Ok(d)
++}
++
+ /// A doubles target code (0 to 4) relative to the acting `slot`: 0 no
+ /// target, 1 and 2 the foes in slots 0 and 1, 3 the user itself, 4 its
+ /// ally (codes 3 and 4 are the user's side's slots, absolutely).
+@@ -1138,6 +1158,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_class::<PyVecEnv>()?;
+     m.add_class::<PyTeamPool>()?;
+     m.add_function(wrap_pyfunction!(_action_table, m)?)?;
++    m.add_function(wrap_pyfunction!(_pokerl_statics, m)?)?;
+     m.add_function(wrap_pyfunction!(relative_target, m)?)?;
+     m.add_function(wrap_pyfunction!(_cross_evaluate, m)?)?;
+     m.add_function(wrap_pyfunction!(_episode_teams, m)?)?;
 diff --git a/crates/pikapro/Cargo.toml b/crates/pikapro/Cargo.toml
 index cc12c3d..3b26993 100644
 --- a/crates/pikapro/Cargo.toml

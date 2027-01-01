@@ -7,10 +7,12 @@
 //! * [`facts`]: those facts, read from a battle.
 
 pub mod damage;
+pub mod encode;
 pub mod facts;
 pub mod guess;
 pub mod ledger;
 pub mod rebuild;
+pub mod sets;
 
 pub use guess::{Guess, MonGuess, SideGuess};
 pub use ledger::{Ledger, Past};
