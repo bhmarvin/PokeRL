@@ -68,3 +68,29 @@ The 13 are 8 coin flips of Shell Side Arm between two equal hits and 5 of Beat U
 It counts 60,000 generated teams. It doesn't yet learn from what a foe did *not* do, or from damage dealt and who moved first.
 
 `compare_python.py` runs PokeRL's Python damage calculator over the same attacks (`JSON=cases.jsonl` makes `damage_check` write them).
+
+## First training runs
+
+Three small models (about 1 million weights), each trained by self-play from nothing for 45 minutes on one CPU core, with the same settings and the same seed. They read the same inputs and differ in what they're allowed to use:
+
+* **features**: fixed facts of each Pokémon and move, plus the calculated damage, speed and knockout chances. PokeRL's approach, with the new inputs.
+* **embeddings**: a learned vector for every species, ability, item and move in place of those.
+* **both**.
+
+Win rates over 2,000 games each, best move only (give or take 2 points):
+
+| | Decisions trained on | random | max base power | simple heuristics |
+|---|---|---|---|---|
+| features | 1.30 million | 99.4% | 96.3% | 80.3% |
+| embeddings | 1.32 million | 95.6% | 62.6% | 21.1% |
+| both | 1.15 million | 99.1% | 93.2% | 72.0% |
+
+Against each other: features beat embeddings in 91.6% of games and both in 61.0%; both beat embeddings in 88.4%.
+
+What this does and doesn't show:
+
+* The training loop works, and the features make learning far faster.
+* It says nothing yet about long training. Embeddings have to be learned from play, and a million decisions is very little: real runs are hundreds of times longer. That comparison needs the GPU.
+* It's one seed each. The gap between features and embeddings is too large to be luck; the one between features and both may not be.
+* Beating the random bot is a low bar. Untrained, two of the three already won about 80% against it, because they prefer attacking to switching.
+* The bots are pikapro's own. Nothing here has played on Showdown.

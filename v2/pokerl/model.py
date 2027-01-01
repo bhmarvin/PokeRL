@@ -158,8 +158,8 @@ def player(model: Model, greedy: bool = True):
     @torch.no_grad()
     def act(step, env):
         model.eval()
-        scores, _ = model(torch.as_tensor(np.array(step["obs"][:, 0]), device=device))
-        chances = masked(scores, torch.as_tensor(np.array(step["masks"][:, 0]), device=device))
+        scores, _ = model(torch.as_tensor(np.array(step.obs[:, 0]), device=device))
+        chances = masked(scores, torch.as_tensor(np.array(step.masks[:, 0]), device=device))
         picked = chances.argmax(-1) if greedy else torch.multinomial(chances.exp(), 1)[:, 0]
         return picked.cpu().numpy()
 
