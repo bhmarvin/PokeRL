@@ -93,12 +93,11 @@ Tactical levers (penalties/bonuses applied per-decision):
 |-------|-------|---------------|
 | good_heal_timing | +0.2 | Healing below 40% HP when not outsped for KO |
 | good_safe_switch | +0.2 | Switching to a mon that resists opponent's STAB |
-| good_tera | +0.5 | Tera grants immunity or enables a KO |
+| good_tera | +0.5 | Tera grants immunity to the opponent's last move |
 | head_hunter_bonus | +0.25/teammate | KOing a mon that threatened multiple teammates |
 | unsafe_stay_in | -0.1 | Staying in when outsped for KO with safe switch available |
 | abandon_boosted_mon | -0.05 | Switching out a +2 mon not under pressure |
 | heal_satiation | -0.05 | 3+ consecutive heals on same mon |
-| wasted_free_switch | 0.0 | Disabled — bad credit assignment at early training |
 | redundant_hazards | -0.05 | Setting hazards already on field |
 | redundant_self_drop | -0.05 | Using self-stat-drop move when better option exists |
 

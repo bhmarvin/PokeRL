@@ -39,7 +39,6 @@ from .constants import (
     _poison_severity,
     _safe_hp_fraction,
     _safe_identifier,
-    _stab_multiplier,
     _stat_stage_multiplier,
     _ABILITY_TYPE_IMMUNITIES,
     _ability_immune,
@@ -82,11 +81,6 @@ class BrentsRLAgent(SinglesEnv):
         self._switch_action_count = 0
         # Track consecutive heals per mon (species → count)
         self._consecutive_heal_count: Dict[str, int] = {}
-        self._last_action_was_heal: Dict[str, bool] = {}
-        # Track wasted free switches: mon species that entered via forced switch after faint
-        self._entered_after_faint: Dict[str, int] = {}
-        self._last_active_species: Optional[str] = None
-        self._last_active_fainted: bool = False
         # Head-Hunter: track opponent alive mons for faint detection
         self._prev_opp_alive: set[str] = set()
         # Retrospective switch tracking: did we just switch?
@@ -439,7 +433,7 @@ class BrentsRLAgent(SinglesEnv):
                 tera_match = self._make_tactical_match(
                     "good_tera",
                     "bonus_good_tera",
-                    self._evaluate_good_tera(battle, action),
+                    self._evaluate_good_tera(battle),
                 )
                 if tera_match is not None:
                     matches.append(tera_match)
@@ -538,12 +532,6 @@ class BrentsRLAgent(SinglesEnv):
                 True,
             ),
             (
-                "good_attack_selection",
-                "bonus_good_attack_selection",
-                self._evaluate_good_attack_selection(battle, move),
-                False,
-            ),
-            (
                 "good_setup",
                 "bonus_good_setup",
                 self._evaluate_good_setup(battle, move),
@@ -586,12 +574,6 @@ class BrentsRLAgent(SinglesEnv):
                 True,
             ),
             (
-                "wasted_free_switch",
-                "penalty_wasted_free_switch",
-                self._evaluate_wasted_free_switch(battle),
-                True,
-            ),
-            (
                 "pivot_into_advantage",
                 "bonus_pivot_into_advantage",
                 self._evaluate_pivot_into_advantage(battle, switch_target),
@@ -606,11 +588,9 @@ class BrentsRLAgent(SinglesEnv):
     def _evaluate_good_tera(
         self,
         battle: AbstractBattle,
-        move: Move,
     ) -> Optional[Dict[str, Any]]:
         """Reward terastallizing when it gains a defensive immunity to the
-        opponent's last move, or when tera enables a KO that wouldn't happen
-        without it (tera STAB pushes damage past remaining HP)."""
+        opponent's last move."""
         active = battle.active_pokemon
         opponent = battle.opponent_active_pokemon
         if active is None or opponent is None:
@@ -636,33 +616,10 @@ class BrentsRLAgent(SinglesEnv):
                 )
                 gains_immunity = pre_tera_mult > 0.0 and post_tera_mult == 0.0
 
-        # Check offensive: tera enables a KO that wouldn't happen without it
-        enables_ko = False
-        move_type = self.vector_builder._resolve_move_type(active, move, battle)
-        if move_type == tera_type and move.base_power and move.base_power > 0:
-            opp_hp = _safe_hp_fraction(opponent)
-            if opp_hp > 0.0:
-                # Compute STAB without tera vs with tera
-                pre_stab = 1.5 if move_type in active.types else 1.0
-                post_stab = _stab_multiplier(active, move_type)
-                if post_stab > pre_stab:
-                    # Get base damage range (uses pre-tera STAB internally)
-                    try:
-                        _, max_pct = self.vector_builder._damage_range_percent(
-                            battle, active, opponent, move, None, None,
-                        )
-                        # Scale max_pct by the STAB upgrade ratio
-                        boosted_max_pct = max_pct * (post_stab / pre_stab) if pre_stab > 0 else max_pct
-                        # Tera enables KO: without tera can't KO, with tera can
-                        enables_ko = max_pct < opp_hp and boosted_max_pct >= opp_hp
-                    except Exception:
-                        pass
-
-        if gains_immunity or enables_ko:
+        if gains_immunity:
             return {
                 "tera_type": str(tera_type),
                 "gains_immunity": gains_immunity,
-                "enables_ko": enables_ko,
             }
         return None
 
@@ -671,14 +628,9 @@ class BrentsRLAgent(SinglesEnv):
         battle: AbstractBattle,
         action: Move | Pokemon,
     ) -> None:
-        """Update per-battle state for heal-satiation and free-switch tracking."""
+        """Update per-battle state for heal-satiation tracking."""
         active = battle.active_pokemon
         active_species = getattr(active, "species", None) if active else None
-
-        # Detect free switch entry: if last active fainted and current active changed
-        if self._last_active_fainted and active_species and active_species != self._last_active_species:
-            self._entered_after_faint[active_species] = battle.turn
-            self._last_active_fainted = False
 
         # Track consecutive heals per active mon
         if isinstance(action, Move) and active_species:
@@ -693,11 +645,6 @@ class BrentsRLAgent(SinglesEnv):
         # If switching, reset heal count for the mon being switched out
         if isinstance(action, Pokemon) and active_species:
             self._consecutive_heal_count[active_species] = 0
-
-        # Track faint status for next turn's free-switch detection
-        if active:
-            self._last_active_species = active_species
-            self._last_active_fainted = bool(getattr(active, "fainted", False))
 
     def _evaluate_abandon_boosted_mon(
         self,
@@ -764,36 +711,6 @@ class BrentsRLAgent(SinglesEnv):
         return {
             "species": species,
             "consecutive_heals": count,
-            "hp_fraction": round(_safe_hp_fraction(active), 3),
-        }
-
-    def _evaluate_wasted_free_switch(
-        self,
-        battle: AbstractBattle,
-    ) -> Optional[Dict[str, Any]]:
-        """Penalize switching out a mon on its very first turn after entering
-        via forced switch (after a teammate fainted). You should have brought
-        the other mon in directly on the free switch."""
-        active = battle.active_pokemon
-        if active is None:
-            return None
-
-        species = getattr(active, "species", None)
-        if species is None:
-            return None
-
-        entry_turn = self._entered_after_faint.pop(species, None)
-        if entry_turn is None:
-            return None
-
-        # Only penalize if switching out on the very next turn after free entry
-        if battle.turn > entry_turn + 1:
-            return None
-
-        return {
-            "species": species,
-            "entry_turn": entry_turn,
-            "switch_turn": battle.turn,
             "hp_fraction": round(_safe_hp_fraction(active), 3),
         }
 
@@ -1009,49 +926,6 @@ class BrentsRLAgent(SinglesEnv):
             "opponent_hp_fraction": round(opponent_hp, 3),
             "best_alt_move": best_alt["move_id"] if best_alt is not None else None,
             "best_alt_expected_value": round(max(best_alt_ev, 0.0), 3),
-        }
-
-    def _evaluate_good_attack_selection(
-        self,
-        battle: AbstractBattle,
-        move: Move,
-    ) -> Optional[Dict[str, Any]]:
-        active = battle.active_pokemon
-        opponent = battle.opponent_active_pokemon
-        if active is None or opponent is None or move.category == MoveCategory.STATUS:
-            return None
-
-        chosen_ev, chosen_max = self._move_expected_metrics(battle, active, opponent, move)
-        opponent_hp = _safe_hp_fraction(opponent)
-        if chosen_ev < 0.25 and chosen_max < opponent_hp:
-            return None
-        if self._move_has_unjustified_tradeoff(battle, active, opponent, move, chosen_ev, chosen_max):
-            return None
-
-        best_move = self._best_move_choice(
-            battle,
-            active,
-            opponent,
-            damaging_only=True,
-        )
-        if best_move is None:
-            return None
-
-        best_ev = float(best_move["expected_value"])
-        ko_pressure = opponent_hp > 0.0 and chosen_max >= opponent_hp
-        near_best = best_ev <= 0.0 or chosen_ev >= best_ev * 0.9
-        if not ko_pressure and not near_best:
-            return None
-
-        return {
-            "chosen_move": move.id,
-            "chosen_expected_value": round(chosen_ev, 3),
-            "chosen_max_pct": round(chosen_max, 3),
-            "opponent_hp_fraction": round(opponent_hp, 3),
-            "best_move": best_move["move_id"],
-            "best_expected_value": round(best_ev, 3),
-            "best_max_pct": round(float(best_move["max_pct"]), 3),
-            "secured_ko": bool(ko_pressure),
         }
 
     def _evaluate_good_setup(
@@ -1307,34 +1181,6 @@ class BrentsRLAgent(SinglesEnv):
                     "max_pct": max_pct,
                 }
         return best_choice
-
-    def _move_has_unjustified_tradeoff(
-        self,
-        battle: AbstractBattle,
-        attacker: Pokemon,
-        defender: Pokemon,
-        move: Move,
-        expected_value: float,
-        max_pct: float,
-    ) -> bool:
-        opponent_hp = _safe_hp_fraction(defender)
-        if opponent_hp > 0.0 and max_pct >= opponent_hp:
-            return False
-
-        self_boosts = self._move_self_boosts(move)
-        relevant_stat = "spa" if move.category == MoveCategory.SPECIAL else "atk"
-        if self_boosts.get(relevant_stat, 0) < 0:
-            return True
-        if self.vector_builder._move_causes_recharge(move) >= 1.0:
-            return True
-
-        recoil = self.vector_builder._estimated_recoil_fraction(
-            attacker,
-            defender,
-            move,
-            expected_value,
-        )
-        return recoil > 0.25 and expected_value < 0.35
 
     def _candidate_switches(self, battle: AbstractBattle) -> list[Pokemon]:
         available_switches = getattr(battle, "available_switches", None)

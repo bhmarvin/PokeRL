@@ -16,4 +16,4 @@ This folder contains short reference documents for the current PokeRL codebase.
 
 ## Notes
 
-- These docs reflect the current code including: 758-dim observation vector with force_switch flag, reward rebalance (victory_value=15.0, halved penalties, disabled wasted_free_switch), removal of Welford normalization, and wider encoder/deeper MLP architecture (705-dim extractor output, [512,256,128] MLP).
+- These docs reflect the current code including: 758-dim observation vector with force_switch flag, reward rebalance (victory_value=15.0, halved penalties, removed wasted_free_switch), removal of Welford normalization, and wider encoder/deeper MLP architecture (705-dim extractor output, [512,256,128] MLP).
