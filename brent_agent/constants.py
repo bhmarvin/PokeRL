@@ -218,7 +218,9 @@ def _stab_multiplier(attacker: Pokemon, move_type: PokemonType) -> float:
     If tera type matches an original type, STAB is 2.0x (adaptability-like)."""
     if getattr(attacker, "is_terastallized", False):
         tera_type = getattr(attacker, "tera_type", None)
-        original_types = attacker.types  # .types returns base types
+        # poke-env's .types is only the tera type once terastallized; the
+        # types it had before are in .base_types.
+        original_types = getattr(attacker, "base_types", None) or attacker.types
         if tera_type is not None:
             tera_stab = move_type == tera_type
             original_stab = move_type in original_types

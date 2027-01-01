@@ -1211,7 +1211,8 @@ class BrentObservationVectorBuilder:
             d = float(def_stats.get("def") or 100)
         else:
             a = float(att_stats.get("spa") or 100)
-            d = float(def_stats.get("spd") or 100)
+            # Psyshock and co. are special but hit Defense
+            d = float(def_stats.get("def" if hits_physical else "spd") or 100)
 
         # Foul Play uses defender's Attack
         if move.id == "foulplay":
