@@ -1,8 +1,13 @@
 """Checkpoint pool for PFSP-style self-play training.
 
 Manages a directory of historical checkpoints and assigns them to
-SubprocVecEnv workers via per-worker files. Workers pick up new
-opponents through SelfPlayPlayer's mtime-based refresh.
+SubprocVecEnv workers via per-worker files. SelfPlayPlayer loads its file
+again when a battle starts and the file has changed.
+
+Results come back the other way. Each pool checkpoint carries its entry name
+in its zip comment, so a worker always knows which opponent it is playing. It
+appends one line per finished battle to a results file next to its checkpoint,
+and collect_results() adds those lines to the pool's win rates.
 """
 from __future__ import annotations
 
@@ -10,8 +15,33 @@ import json
 import os
 import random
 import shutil
-from dataclasses import asdict, dataclass, field
-from typing import Optional
+import zipfile
+from dataclasses import asdict, dataclass
+from typing import BinaryIO, Optional, Union
+
+
+def tag_checkpoint(path: str, name: str) -> None:
+    """Store the pool entry name inside the checkpoint (as the zip comment)."""
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.comment = name.encode("utf-8")
+
+
+def read_checkpoint_tag(source: Union[str, BinaryIO]) -> Optional[str]:
+    """Return the pool entry name stored in a checkpoint, or None."""
+    with zipfile.ZipFile(source) as archive:
+        return archive.comment.decode("utf-8") or None
+
+
+def results_path(worker_path: str) -> str:
+    """File where the worker that watches worker_path reports its battles."""
+    return worker_path + ".results.jsonl"
+
+
+def append_result(worker_path: str, opponent: str, agent_won: Optional[bool]) -> None:
+    """Report one finished battle (agent_won is None for a tie)."""
+    line = json.dumps({"opponent": opponent, "agent_won": agent_won})
+    with open(results_path(worker_path), "a", encoding="utf-8", newline="\n") as f:
+        f.write(line + "\n")
 
 
 @dataclass
@@ -40,6 +70,7 @@ class CheckpointPool:
         self.max_size = max_size
         self.entries: list[PoolEntry] = []
         self._generation = 0
+        self._result_offsets: dict[str, int] = {}  # bytes already counted per results file
         os.makedirs(pool_dir, exist_ok=True)
         self._load_manifest()
 
@@ -53,11 +84,17 @@ class CheckpointPool:
         with open(path) as f:
             data = json.load(f)
         self._generation = data.get("generation", 0)
+        self._result_offsets = data.get("result_offsets", {})
         self.entries = [PoolEntry(**e) for e in data.get("entries", [])]
+        # Pools saved before checkpoints were tagged.
+        for entry in self.entries:
+            if os.path.exists(entry.path) and read_checkpoint_tag(entry.path) != entry.name:
+                tag_checkpoint(entry.path, entry.name)
 
     def save_manifest(self) -> None:
         data = {
             "generation": self._generation,
+            "result_offsets": self._result_offsets,
             "entries": [asdict(e) for e in self.entries],
         }
         path = self._manifest_path()
@@ -72,6 +109,7 @@ class CheckpointPool:
 
         pool_path = os.path.join(self.pool_dir, f"{name}.zip")
         shutil.copy2(checkpoint_path, pool_path)
+        tag_checkpoint(pool_path, name)
 
         self.entries.append(PoolEntry(name=name, path=pool_path))
 
@@ -89,16 +127,52 @@ class CheckpointPool:
         )
         return pool_path
 
-    def update_result(self, pool_name: str, won: bool) -> None:
-        """Record a win/loss against a pool checkpoint."""
+    def update_result(self, pool_name: str, won: Optional[bool]) -> None:
+        """Record one battle against a pool checkpoint (won is None for a tie).
+
+        Results for checkpoints that were evicted meanwhile are ignored.
+        """
         for entry in self.entries:
             if entry.name == pool_name:
                 entry.games += 1
-                if won:
+                if won is True:
                     entry.wins += 1
-                else:
+                elif won is False:
                     entry.losses += 1
                 return
+
+    def collect_results(self, worker_paths: list[str]) -> int:
+        """Add the battles that workers reported since the last call.
+
+        Returns the number of new results read. Each results file is only
+        ever appended to. The pool remembers how far it has read, so no
+        battle counts twice, even after a restart.
+        """
+        collected = 0
+        for worker_path in worker_paths:
+            path = results_path(worker_path)
+            if not os.path.exists(path):
+                continue
+            key = os.path.basename(path)
+            offset = self._result_offsets.get(key, 0)
+            if os.path.getsize(path) < offset:
+                offset = 0  # the file was replaced
+            with open(path, "rb") as f:
+                f.seek(offset)
+                data = f.read()
+            # Leave a line that is still being written for the next call.
+            data = data[: data.rfind(b"\n") + 1]
+            self._result_offsets[key] = offset + len(data)
+            for line in data.splitlines():
+                try:
+                    result = json.loads(line)
+                except ValueError:
+                    continue  # a worker was killed while writing this line
+                self.update_result(result["opponent"], result["agent_won"])
+                collected += 1
+
+        self.save_manifest()
+        return collected
 
     def sample_pfsp(self, n: int) -> list[PoolEntry]:
         """Sample n entries weighted by difficulty (PFSP).

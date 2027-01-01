@@ -450,6 +450,13 @@ class PokeEnvEvalCallback(BaseCallback):
                 f"{format_tactical_shaping_report(eval_tactical_shaping_report)}"
             )
 
+        # Count finished self-play battles before the pool changes, so PFSP
+        # samples from up-to-date win rates.
+        if self.pool is not None and self.worker_checkpoint_paths:
+            n_results = self.pool.collect_results(self.worker_checkpoint_paths)
+            if self.verbose:
+                print(f"  [Pool] counted {n_results} new battle result(s)")
+
         if mean_reward > self.best_mean_reward:
             self.best_mean_reward = mean_reward
             os.makedirs(self.best_model_save_path, exist_ok=True)
