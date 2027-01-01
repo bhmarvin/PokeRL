@@ -115,6 +115,30 @@ Before each move it:
 
 It looks only one turn ahead, and it believes the foe plays like the network.
 
+**What it adds.** The same small model (*features*, above) with and without the search, 2,000 games for each number, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range.
+
+| Against | Without the search | With it |
+|---|---|---|
+| itself without the search | 50% | **73.9%** (71.9 to 75.8) |
+| simple heuristics, the strongest built-in bot | 82.7% (81.0 to 84.3) | **90.1%** (88.7 to 91.3) |
+
+So it loses about 4 in 10 fewer games to the bot. It changes the model's own move about one time in six.
+
+Settings tried before that, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
+
+| `--trust` | | |
+|---|---|---|
+| 0.03 | 77.8% | 88.5% |
+| **0.05**, the default | 76.5% | 89.8% |
+| 0.1 (200 games) | 68.0% | 92.5% |
+| 0.2 | 60.8% | 87.8% |
+
+Letting the foe answer the player's plan too (`--answer 0.1`) didn't help: 73.0% against itself.
+
+**Time per move**, one decision at a time on a 2.8 GHz server CPU: 42 ms on one core and 28 ms on four. With 32 worlds and more moves each, 117 ms on four.
+
+What this doesn't show: nothing has played on Showdown or against people, it's one small model, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
+
 **It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Two tests (`cargo test`) hold it to that:
 
 * The foe's whole hidden side is swapped for another that fits the same log: sets, unseen Pokémon, exact HP, counters, dice and the move it has already chosen. Every number the search reads stays the same, bit for bit, at 109 decisions of 12 games. The foe's own view did change at all 109.
