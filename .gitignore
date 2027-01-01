@@ -16,3 +16,6 @@ pokemon-showdown/
 .ruff_cache/
 
 *.log
+
+# v2: the engine is cloned here by v2/setup_pikapro.py
+v2/.pikapro/
