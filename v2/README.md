@@ -115,14 +115,17 @@ Before each move it:
 
 It looks only one turn ahead, and it believes the foe plays like the network.
 
-**What it adds.** The same small model (*features*, above) with and without the search, 2,000 games for each number, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range.
+**What it adds.** Each model with and without the search, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range. Simple heuristics is the strongest built-in bot.
 
-| Against | Without the search | With it |
-|---|---|---|
-| itself without the search | 50% | **73.9%** (71.9 to 75.8) |
-| simple heuristics, the strongest built-in bot | 82.7% (81.0 to 84.3) | **90.1%** (88.7 to 91.3) |
+| Model | Games each | Against itself without the search | Against simple heuristics, without | With the search |
+|---|---|---|---|---|
+| trained 45 minutes (*features*, above) | 2,000 | **73.9%** (71.9 to 75.8) | 82.7% (81.0 to 84.3) | **90.1%** (88.7 to 91.3) |
+| 80 minutes | 1,000 | **69.4%** (66.5 to 72.2) | 86.0% (83.7 to 88.0) | **91.6%** (89.7 to 93.2) |
+| 2 hours | 2,000 | **66.9%** (64.8 to 68.9) | 88.8% (87.3 to 90.1) | **92.4%** (91.2 to 93.5) |
 
-So it loses about 4 in 10 fewer games to the bot. It changes the model's own move about one time in six.
+The search helps every time, and less as the model gets better: a stronger model already finds more of these moves by itself. It changes the model's own move about one time in six to nine.
+
+Guessing twice as many worlds and trying more moves in each (3.4 times the work) added nothing clear: 70.5% against 69.4%, on the same 1,000 battles.
 
 Settings tried before that, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
 
@@ -135,9 +138,9 @@ Settings tried before that, in 400 games each on other battles, with the win rat
 
 Letting the foe answer the player's plan too (`--answer 0.1`) didn't help: 73.0% against itself.
 
-**Time per move**, one decision at a time on a 2.8 GHz server CPU: 42 ms on one core and 28 ms on four. With 32 worlds and more moves each, 117 ms on four.
+**Time per move**, one decision at a time on a 2.8 GHz server CPU: about 40 ms on one core and 25 ms on four. With 32 worlds and more moves each, 117 ms on four.
 
-What this doesn't show: nothing has played on Showdown or against people, it's one small model, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
+What this doesn't show: nothing has played on Showdown or against people, these are small models, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
 
 **It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Two tests (`cargo test`) hold it to that:
 
