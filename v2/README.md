@@ -11,7 +11,7 @@ A new start for PokeRL's training, on [pikapro](https://github.com/spedr/pikapro
 | The model and self-play training | `pokerl/model.py`, `pokerl/train.py` |
 | What damage, speed and silence say of a foe's hidden item, ability and stats | `pokerl-core/src/clues.rs` |
 | Guesses whole worlds that fit what a player has seen, and plays pairs of moves out in them | `pokerl-core/src/worlds.rs`, `search.rs` |
-| The search, which looks one turn ahead before each move | `pokerl/search.py` |
+| The search, which looks a few turns ahead before each move | `pokerl/search.py` |
 | What we change in pikapro | `pikapro.patch`, on commit `bd86e07` |
 
 ## Setup
@@ -128,12 +128,34 @@ Before each move it:
 1. guesses 8 worlds: whole battles that fit what the player has seen, with the foe's unseen Pokémon, sets and exact HP filled in;
 2. asks the network, in each world, what the foe would likely do from its own side;
 3. plays the player's 6 likeliest actions against the foe's 4 likeliest in the engine;
-4. lets the network score where each pair leads, from what the player would see there;
-5. moves the network's own choice toward the actions that did well. `--trust` says how far.
+4. plays each of those on for 2 more decisions, with the network moving for both sides (`--further`);
+5. lets the network score where each pair leads, from what the player would see there;
+6. moves the network's own choice toward the actions that did well. `--trust` says how far.
 
-It looks only one turn ahead, and it believes the foe plays like the network.
+In step 4 nobody searches: both sides draw their moves from the network, each from its own view. The search believes the foe plays like the network.
 
-**What it adds.** Each model with and without the search, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range. Simple heuristics is the strongest built-in bot.
+**Looking further wins more.** With the 2-hour model and the clues, over 2,000 games for each number:
+
+| The search | Against itself without the search | Against simple heuristics | Against the search one turn ahead |
+|---|---|---|---|
+| one turn (`--further 0`) | 68.2% (66.1 to 70.2) | 92.7% (91.5 to 93.8) | |
+| 2 decisions further, the default | **77.1%** (75.2 to 78.9) | **94.0%** (92.9 to 95.0) | **57.2%** (55.1 to 59.4) |
+
+The gain against the bot is small enough to be luck; the other two aren't. It takes about 4 times as long per move. Shorter trials against the one-turn search chose the setting, on other battles:
+
+| | Games | Win rate |
+|---|---|---|
+| `--further 1` | 300 | 56.0% (50.3 to 61.5) |
+| **`--further 2`**, the default | 700 | 61.4% (57.8 to 65.0) |
+| `--further 4` | 300 | 54.3% (48.7 to 59.9) |
+| `--further 2 --trust 0.03` | 300 | 60.3% (54.7 to 65.7) |
+| `--further 2 --trust 0.08` | 300 | 52.3% (46.7 to 57.9) |
+| `--further 2 --worlds 16` | 300 | 55.0% (49.3 to 60.5) |
+| `--further 2 --fade 0.5`, where the nearer scores count too | 400 | 53.5% (48.6 to 58.3) |
+
+These are too few games to rank the close ones. The fresh battles came out below the trial that picked the setting, as they usually do.
+
+**What one turn adds.** These are from before the search looked further. Each model with and without the search, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range. Simple heuristics is the strongest built-in bot.
 
 | Model | Games each | Against itself without the search | Against simple heuristics, without | With the search |
 |---|---|---|---|---|
@@ -145,7 +167,7 @@ The search helps every time, and less as the model gets better: a stronger model
 
 Guessing twice as many worlds and trying more moves in each (3.4 times the work) added nothing clear: 70.5% against 69.4%, on the same 1,000 battles.
 
-**Better guesses don't win more games yet.** The table above is from before the search used the clues. With the 2-hour model, over 2,000 games for each number:
+**Better guesses don't win more games yet.** The table above is from before the search used the clues. These games still look one turn ahead. With the 2-hour model, over 2,000 games for each number:
 
 | The search | Against itself without the search | Against simple heuristics |
 |---|---|---|
@@ -156,7 +178,7 @@ Guessing twice as many worlds and trying more moves in each (3.4 times the work)
 
 Played directly against each other (`--against search:clues=0`), the search with the clues won **50.5%** (48.3 to 52.6) of 2,000 games against the one without: a tie. The last two rows are a test only, with the truth put in place of the guesses; that code isn't here. They show how little there is to win this way: a few points against itself, and nothing against the bot. The clues stay on because their guesses are clearly more often right and cost nothing to speak of.
 
-Settings tried before that, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
+Settings tried before that, one turn ahead, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
 
 | `--trust` | | |
 |---|---|---|
@@ -167,7 +189,7 @@ Settings tried before that, in 400 games each on other battles, with the win rat
 
 Letting the foe answer the player's plan too (`--answer 0.1`) didn't help: 73.0% against itself.
 
-**Time per move**, one decision at a time on a 2.8 GHz server CPU: about 40 ms on one core and 25 ms on four. With 32 worlds and more moves each, 117 ms on four.
+**Time per move**, one decision at a time on a 2.8 GHz server CPU: about 100 ms on one core and 57 ms on four, where one turn ahead takes 25 ms and 15 ms. One move in twenty takes longer than 130 ms on one core.
 
 What this doesn't show: nothing has played on Showdown or against people, these are small models, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
 
