@@ -1,0 +1,150 @@
+# PokeRL v2, on pikapro
+
+A new start for PokeRL's training, on [pikapro](https://github.com/spedr/pikapro-engine), a Rust simulator of Showdown's Gen 9 battles. Nothing here touches the current training code.
+
+| Part | Where |
+|---|---|
+| Makes a playable battle from what one player has seen and a guess at the rest, which search needs | `pokerl-core/src/rebuild.rs`, `ledger.rs`, `guess.rs` |
+| Damage and speed, Showdown's formula | `pokerl-core/src/damage.rs`, `facts.rs` |
+| Chances of a foe's hidden moves, item, ability and Tera type | `pokerl-core/src/sets.rs` |
+| The model's inputs (1,612 numbers) | `pokerl-core/src/encode.rs` |
+| The model and self-play training | `pokerl/model.py`, `pokerl/train.py` |
+| Guesses whole worlds that fit what a player has seen, and plays pairs of moves out in them | `pokerl-core/src/worlds.rs`, `search.rs` |
+| The search, which looks one turn ahead before each move | `pokerl/search.py` |
+| What we change in pikapro | `pikapro.patch`, on commit `bd86e07` |
+
+## Setup
+
+Needs git, [Rust](https://rustup.rs) and Python 3.10 or later with PyTorch and NumPy.
+
+```
+python v2/setup_pikapro.py
+pip install ./v2/.pikapro/crates/pikapro-py
+python v2/pokerl/train.py --minutes 10 --kind both --out runs/both
+```
+
+Add `--device cuda --battles 2048` or so on a GPU; neither that nor Windows has been tried yet. To pick a model size, `python v2/pokerl/train.py --speed 128 256 384 512 --device cuda --battles 1024` trains each width for a minute and prints its speed and memory.
+
+After changing something in `v2/.pikapro`, run `python v2/setup_pikapro.py --save` to put it in the patch.
+
+## Checks
+
+Run these in `v2/.pikapro`. The results are from seeds that weren't used while building.
+
+```
+cargo test --release -p pokerl-core --features probe
+cargo run --release -p pokerl-core --bin exact 3000 50000
+cargo run --release -p pokerl-core --features probe --bin damage_check 30000 50000
+cargo run --release -p pokerl-core --bin belief_check 1000
+cargo run --release -p pokerl-core --bin worlds 50
+```
+
+**Rebuilt battles** (`exact`). At every decision of random games, the battle is rebuilt from one player's view plus the true hidden facts, then both are played to the end with the same dice. They must match event for event.
+
+| Positions | Played on differently |
+|---|---|
+| no Zoroark on either team: 808,177 | 24 (0.003%) |
+| a Zoroark on a team: 19,543 | 680 (3.5%) |
+
+A foe's Zoroark under an unbroken Illusion can't be told apart from the Pokémon it copies, so the rebuilt battle has the wrong one there. The other 24 haven't been looked into.
+
+**Damage** (`damage_check`). The formula against the rolls inside the simulator, in positions of random games.
+
+| | Right | Wrong |
+|---|---|---|
+| Damage rolls, 268 attacks | 5,551,589 | 13 |
+| Speeds | 6,243,585 | 0 |
+| Later hits of Triple Axel | 43,371 | 598 |
+
+The 13 are 8 coin flips of Shell Side Arm between two equal hits and 5 of Beat Up, whose hits are averaged. Left out: Fickle Beam's random doubling, and hits on a Disguise or Ice Face.
+
+**Hidden sets** (`belief_check`), by how many of a foe's moves have been seen, when the foe plays at random:
+
+| Moves seen | Sets that still fit | Hidden moves right | Item right | Ability right |
+|---|---|---|---|---|
+| 0 | 5.5 | 80.2% | 74.7% | 91.5% |
+| 1 | 3.3 | 84.7% | 78.9% | 95.1% |
+| 2 | 2.2 | 86.0% | 88.3% | 96.4% |
+| 3 | 1.5 | 86.5% | 94.0% | 97.8% |
+| 4 | 1.1 | | 97.1% | 98.2% |
+
+It counts 60,000 generated teams. It doesn't yet learn from what a foe did *not* do, or from damage dealt and who moved first.
+
+`compare_python.py` runs PokeRL's Python damage calculator over the same attacks (`JSON=cases.jsonl` makes `damage_check` write them).
+
+## First training runs
+
+Three small models (about 1 million weights), each trained by self-play from nothing for 45 minutes on one CPU core, with the same settings and the same seed. They read the same inputs and differ in what they're allowed to use:
+
+* **features**: fixed facts of each Pokémon and move, plus the calculated damage, speed and knockout chances. PokeRL's approach, with the new inputs.
+* **embeddings**: a learned vector for every species, ability, item and move in place of those.
+* **both**.
+
+Win rates over 2,000 games each, best move only (give or take 2 points):
+
+| | Decisions trained on | random | max base power | simple heuristics |
+|---|---|---|---|---|
+| features | 1.30 million | 99.4% | 96.3% | 80.3% |
+| embeddings | 1.32 million | 95.6% | 62.6% | 21.1% |
+| both | 1.15 million | 99.1% | 93.2% | 72.0% |
+
+Against each other: features beat embeddings in 91.6% of games and both in 61.0%; both beat embeddings in 88.4%.
+
+What this does and doesn't show:
+
+* The training loop works, and the features make learning far faster.
+* It says nothing yet about long training. Embeddings have to be learned from play, and a million decisions is very little: real runs are hundreds of times longer. That comparison needs the GPU.
+* It's one seed each. The gap between features and embeddings is too large to be luck; the one between features and both may not be.
+* Beating the random bot is a low bar. Untrained, two of the three already won about 80% against it, because they prefer attacking to switching.
+* The bots are pikapro's own. Nothing here has played on Showdown.
+
+## The search
+
+```
+python v2/pokerl/search.py runs/v2/model.pt --games 1000 --plain
+python v2/pokerl/search.py runs/v2/model.pt --time 200
+```
+
+Before each move it:
+
+1. guesses 8 worlds: whole battles that fit what the player has seen, with the foe's unseen Pokémon, sets and exact HP filled in;
+2. asks the network, in each world, what the foe would likely do from its own side;
+3. plays the player's 6 likeliest actions against the foe's 4 likeliest in the engine;
+4. lets the network score where each pair leads, from what the player would see there;
+5. moves the network's own choice toward the actions that did well. `--trust` says how far.
+
+It looks only one turn ahead, and it believes the foe plays like the network.
+
+**What it adds.** Each model with and without the search, on battles that weren't used to choose the settings. Each pair of teams is played from both seats, best move only, and the brackets hold the 95% range. Simple heuristics is the strongest built-in bot.
+
+| Model | Games each | Against itself without the search | Against simple heuristics, without | With the search |
+|---|---|---|---|---|
+| trained 45 minutes (*features*, above) | 2,000 | **73.9%** (71.9 to 75.8) | 82.7% (81.0 to 84.3) | **90.1%** (88.7 to 91.3) |
+| 80 minutes | 1,000 | **69.4%** (66.5 to 72.2) | 86.0% (83.7 to 88.0) | **91.6%** (89.7 to 93.2) |
+| 2 hours | 2,000 | **66.9%** (64.8 to 68.9) | 88.8% (87.3 to 90.1) | **92.4%** (91.2 to 93.5) |
+
+The search helps every time, and less as the model gets better: a stronger model already finds more of these moves by itself. It changes the model's own move about one time in six to nine.
+
+Guessing twice as many worlds and trying more moves in each (3.4 times the work) added nothing clear: 70.5% against 69.4%, on the same 1,000 battles.
+
+Settings tried before that, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
+
+| `--trust` | | |
+|---|---|---|
+| 0.03 | 77.8% | 88.5% |
+| **0.05**, the default | 76.5% | 89.8% |
+| 0.1 (200 games) | 68.0% | 92.5% |
+| 0.2 | 60.8% | 87.8% |
+
+Letting the foe answer the player's plan too (`--answer 0.1`) didn't help: 73.0% against itself.
+
+**Time per move**, one decision at a time on a 2.8 GHz server CPU: about 40 ms on one core and 25 ms on four. With 32 worlds and more moves each, 117 ms on four.
+
+What this doesn't show: nothing has played on Showdown or against people, these are small models, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
+
+**It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Two tests (`cargo test`) hold it to that:
+
+* The foe's whole hidden side is swapped for another that fits the same log: sets, unseen Pokémon, exact HP, counters, dice and the move it has already chosen. Every number the search reads stays the same, bit for bit, at 109 decisions of 12 games. The foe's own view did change at all 109.
+* The same battle with the foe's bench in another order reads the same at 84 decisions, over 57 switches of the foe. The engine's log carries each Pokémon's place in its team, which a player never sees.
+
+**The guesses fit** (`worlds`): 19,048 of 19,056 worlds at 2,382 decisions, and one decision had none, where the network's own move is played. A world takes 60 µs to make and a pair of moves 27 µs to play, on one core.
