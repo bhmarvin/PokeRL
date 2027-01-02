@@ -40,7 +40,7 @@ fn main() {
             .collect();
         let mut obs = vec![0.0; list.len() * size];
         let t = Instant::now();
-        let led = a.play_out(&list, &mut obs);
+        let led = a.play_out(&list, false, &mut obs);
         play += t.elapsed().as_secs_f64();
         plays += led.len();
         refused += led.iter().filter(|x| **x == Led::Refused).count();

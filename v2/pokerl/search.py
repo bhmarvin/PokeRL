@@ -1,4 +1,4 @@
-"""Looks one turn ahead before each move.
+"""Looks a few turns ahead before each move.
 
     python v2/pokerl/search.py runs/v2/model.pt --games 1000
     python v2/pokerl/search.py runs/v2/model.pt --against simple_heuristics
@@ -8,7 +8,9 @@ For a decision the search guesses a few worlds: whole battles that fit what
 the player has seen, with the foe's unseen Pokémon and sets filled in from
 random battle teams. In each world the network says what the foe would likely
 do from its side, the best-looking pairs of choices are played out in the
-engine, and the network scores where each leads, as the player would see it.
+engine and on from there for a few decisions with the network moving for both
+(``--further``), and the network scores where each leads, as the player would
+see it.
 The choice is the network's own, moved toward what did well.
 
 The search starts from the player's view and the public log alone: the engine
@@ -52,6 +54,11 @@ class Settings:
     # Weigh the guesses by damage, speed and what the foe didn't do (0: go
     # only by what it has shown).
     clues: int = 1
+    # Play on from there for this many decisions, both sides moving as the
+    # network would, and score those positions too. Each counts for `fade`
+    # times the one before it, except that the last one gets the rest.
+    further: int = 2
+    fade: float = 1.0
 
 
 class Net:
@@ -62,7 +69,8 @@ class Net:
         self.device = next(model.parameters()).device
 
     @torch.no_grad()
-    def read(self, obs: np.ndarray, batch: int = 4096) -> tuple[torch.Tensor, torch.Tensor]:
+    def read(self, obs: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+        batch = 4096 if self.device.type != "cpu" else 512  # what fits a CPU's cache is a third faster
         parts = [self.model(torch.from_numpy(obs[k : k + batch]).to(self.device)) for k in range(0, len(obs), batch)]
         if not parts:
             return torch.zeros(0, ACTIONS), torch.zeros(0)
@@ -127,12 +135,14 @@ class Search(Net):
         use = use.expand(shape)
         look, world, a, b, dice = use.nonzero(as_tuple=True)
         arrays = [look, world, mine[look, a], foe[look, world, b], dice]
-        leaf, how, won = arena.play_out(*(x.numpy() for x in arrays))
+        leaf, how, won = arena.play_out(*(x.numpy() for x in arrays), s.further > 0)
         value = torch.from_numpy(won)
         on = np.flatnonzero(how == 0)
-        value[on] = self.read(leaf[on])[1]
-        self.moves += n
+        logits, value[on] = self.read(leaf[on])
         self.leaves += len(leaf)
+        if s.further:
+            value = self.play_on(arena, value, on, logits, look * K * s.dice + world * s.dice + dice)
+        self.moves += n
 
         # The average over the dice, [n, K, A, B], with no score where a
         # world couldn't play the pair.
@@ -171,6 +181,33 @@ class Search(Net):
         plan = torch.full((n, ACTIONS), -1e9).scatter(1, mine, new.masked_fill(~tried, -1e9)).log_softmax(-1)
         scores = torch.full((n, ACTIONS), math.nan).scatter(1, mine, torch.where(seen & tried, score, math.nan))
         return plan, scores
+
+
+    def play_on(self, arena, value: torch.Tensor, on: np.ndarray, logits: torch.Tensor, same: torch.Tensor) -> torch.Tensor:
+        """Plays the battles ``on`` further, from where they are worth
+        ``value`` and the network would do ``logits``. Those with the same
+        number in ``same`` get the same dice."""
+        s, left = self.settings, 1.0
+        total, last = torch.zeros_like(value), value.clone()
+        for _ in range(s.further):
+            total, left = total + left * (1 - s.fade) * last, left * s.fade
+            if not len(on):
+                continue
+            masks, foe = arena.see()
+            masks = torch.from_numpy(masks[on])
+            both = torch.stack([logits, self.read(foe[on])[0]], 1)
+            luck = self.rng.gumbel(size=(int(same.max()) + 1, 2, ACTIONS)).astype(np.float32)
+            pick = (masked(both.flatten(0, 1), masks.flatten(0, 1)).view_as(both).log_softmax(-1)
+                    + torch.from_numpy(luck)[same[on]]).argmax(-1)
+            actions = np.full((len(value), 2), -1, dtype=np.int64)
+            actions[on] = torch.where(masks.any(-1), pick, -1).numpy()
+            obs, how, won = arena.go_on(actions.reshape(-1))
+            over = on[how[on] == 1]
+            last[over] = torch.from_numpy(won[over])
+            on = on[how[on] == 0]
+            logits, last[on] = self.read(obs[on])
+            self.leaves += 2 * len(on)
+        return total + left * last
 
 
 def wilson(wins: float, games: int, z: float = 1.96) -> tuple[float, float]:

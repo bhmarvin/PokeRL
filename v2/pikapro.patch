@@ -81,10 +81,10 @@ index cc77b87..c902ec2 100644
  #[cfg(feature = "python")]
 diff --git a/crates/pikapro-py/src/pokerl.rs b/crates/pikapro-py/src/pokerl.rs
 new file mode 100644
-index 0000000..43ad6fa
+index 0000000..1c9600e
 --- /dev/null
 +++ b/crates/pikapro-py/src/pokerl.rs
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,213 @@
 +//! PokeRL's search arena for Python (`pokerl_core::search`), as `_Arena`.
 +//! Its users are `v2/pokerl/search.py` and its tests.
 +
@@ -215,15 +215,18 @@ index 0000000..43ad6fa
 +    /// `world` say where, `foe` is negative where it has no choice. Returns
 +    /// what the player sees then `[plays, size]`, how each went (0 goes on,
 +    /// 1 over, 2 not possible in that world) and the result of those over.
++    /// To play on from there, `keep` the battles.
++    #[pyo3(signature = (look, world, mine, foe, dice, keep = false))]
 +    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 +    fn play_out<'py>(
-+        &self,
++        &mut self,
 +        py: Python<'py>,
 +        look: PyReadonlyArray1<'py, i64>,
 +        world: PyReadonlyArray1<'py, i64>,
 +        mine: PyReadonlyArray1<'py, i64>,
 +        foe: PyReadonlyArray1<'py, i64>,
 +        dice: PyReadonlyArray1<'py, i64>,
++        keep: bool,
 +    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
 +        let n = look.len();
 +        if [world.len(), mine.len(), foe.len(), dice.len()] != [n; 4] {
@@ -245,17 +248,51 @@ index 0000000..43ad6fa
 +            })
 +            .collect::<PyResult<_>>()?;
 +        let mut obs = vec![0.0f32; n * self.arena.size()];
-+        let led = py.detach(|| self.arena.play_out(&plays, &mut obs));
-+        let (mut how, mut won) = (vec![0i64; n], vec![0.0f32; n]);
-+        for (k, l) in led.iter().enumerate() {
-+            match l {
-+                Led::On => {}
-+                Led::Over(x) => (how[k], won[k]) = (1, *x),
-+                Led::Refused => how[k] = 2,
-+            }
-+        }
++        let led = py.detach(|| self.arena.play_out(&plays, keep, &mut obs));
++        let (how, won) = outcomes(&led);
 +        Ok((array(py, obs, vec![n, self.arena.size()])?, array(py, how, vec![n])?, array(py, won, vec![n])?))
 +    }
++
++    /// For the battles kept: what the player and the foe can do next,
++    /// `[plays, 2, 15]`, and what the foe sees, `[plays, size]`.
++    fn see<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let n = self.arena.lines.len();
++        let (mut masks, mut foe) = (vec![false; 2 * n * ACTIONS], vec![0.0f32; n * self.arena.size()]);
++        py.detach(|| self.arena.see(&mut masks, &mut foe));
++        Ok((array(py, masks, vec![n, 2, ACTIONS])?, array(py, foe, vec![n, self.arena.size()])?))
++    }
++
++    /// Plays every battle kept on to its next decision: two actions for
++    /// each, the player's and the foe's, negative for none. Returns the same
++    /// as [`play_out`](PyArena::play_out).
++    #[allow(clippy::type_complexity)]
++    fn go_on<'py>(
++        &mut self,
++        py: Python<'py>,
++        actions: PyReadonlyArray1<'py, i64>,
++    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let n = self.arena.lines.len();
++        if actions.len() != 2 * n {
++            return Err(err("two actions for each battle".into()));
++        }
++        let actions: Vec<[Option<usize>; 2]> =
++            actions.as_slice()?.chunks(2).map(|a| [a[0], a[1]].map(|a| usize::try_from(a).ok())).collect();
++        let mut obs = vec![0.0f32; n * self.arena.size()];
++        let led = py.detach(|| self.arena.go_on(&actions, &mut obs));
++        let (how, won) = outcomes(&led);
++        Ok((array(py, obs, vec![n, self.arena.size()])?, array(py, how, vec![n])?, array(py, won, vec![n])?))
++    }
++}
++
++/// How each play went, and the result of those that ended.
++fn outcomes(led: &[Led]) -> (Vec<i64>, Vec<f32>) {
++    led.iter()
++        .map(|l| match l {
++            Led::On => (0, 0.0),
++            Led::Over(x) => (1, *x),
++            Led::Refused => (2, 0.0),
++        })
++        .unzip()
 +}
 +
 +pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

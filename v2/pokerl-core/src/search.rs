@@ -217,41 +217,112 @@ impl Look {
     }
 
     /// Plays `p` out to the next decision of either player, and writes what
-    /// the player sees there.
-    pub fn play_out(&self, rules: &Rules, p: &Play, obs: &mut [f32]) -> Led {
-        let Some(world) = &self.worlds[p.world] else { return Led::Refused };
+    /// the player sees there. The battle that goes on from there comes too.
+    pub fn play_out(&self, rules: &Rules, p: &Play, obs: &mut [f32]) -> (Led, Option<Line>) {
+        let refused = (Led::Refused, None);
+        let Some(world) = &self.worlds[p.world] else { return refused };
         let me = self.known.me;
-        let Some(mine) = self.choices.get(p.mine).copied().flatten() else { return Led::Refused };
+        let Some(mine) = self.choices.get(p.mine).copied().flatten() else { return refused };
         // The same dice for every pair of choices in a world, so what
         // differs is the choices.
         let mut b = world.battle.fork(Seed::fast(mix(&[self.seed, p.world as u64, p.dice, 1])));
         b.drain_events();
         if b.submit(me, mine).is_err() {
-            return Led::Refused;
+            return refused;
         }
         if let Some(a) = p.foe {
             let legal = b.legal_actions(me.foe());
-            let Some(c) = rules.choice(legal, &world.foe_own, a) else { return Led::Refused };
+            let Some(c) = rules.choice(legal, &world.foe_own, a) else { return refused };
             if b.submit(me.foe(), c).is_err() {
-                return Led::Refused;
+                return refused;
             }
         }
-        if let Some(r) = b.result() {
+        let mut line = Line {
+            me,
+            battle: b,
+            public: self.known.public,
+            own: [self.known.own, world.foe_own],
+            team: [self.known.own_team, world.foe_team],
+        };
+        let led = line.read(rules, obs);
+        (led, (led == Led::On).then_some(line))
+    }
+}
+
+/// A guessed battle some way past the decision being looked into.
+#[derive(Debug)]
+pub struct Line {
+    me: SideId,
+    battle: Battle,
+    public: PublicTracker,
+    /// What each sees of its own side, the player first.
+    own: [OwnOverlay; 2],
+    team: [OwnTeam; 2],
+}
+
+impl Line {
+    /// Takes in what has happened, and writes what the player sees.
+    fn read(&mut self, rules: &Rules, obs: &mut [f32]) -> Led {
+        if let Some(r) = self.battle.result() {
             return Led::Over(match r.winner {
-                Some(w) if w == me => 1.0,
+                Some(w) if w == self.me => 1.0,
                 Some(_) => -1.0,
                 None => 0.0,
             });
         }
-        let mut public = self.known.public;
-        for e in b.drain_events() {
-            public.apply(&e);
+        for e in self.battle.drain_events() {
+            self.public.apply(&e);
         }
-        let own = OwnOverlay::from_battle(&b, me);
-        let mut team = self.known.own_team;
-        team.observe(&own);
-        rules.inputs.encode(&PlayerView::new(me, &public, &own).with_team(&team), &rules.tables, obs);
+        for (k, side) in [self.me, self.me.foe()].into_iter().enumerate() {
+            self.own[k] = OwnOverlay::from_battle(&self.battle, side);
+            self.team[k].observe(&self.own[k]);
+        }
+        rules.inputs.encode(&self.view(0), &rules.tables, obs);
         Led::On
+    }
+
+    /// The player's view, or the foe's (1).
+    fn view(&self, k: usize) -> PlayerView<'_> {
+        PlayerView::new(self.side(k), &self.public, &self.own[k]).with_team(&self.team[k])
+    }
+
+    fn side(&self, k: usize) -> SideId {
+        if k == 0 { self.me } else { self.me.foe() }
+    }
+
+    fn legal(&self, k: usize) -> LegalActions {
+        shown(&self.battle, &self.own[k], &self.public, self.side(k))
+    }
+
+    /// What both can do next, and what the foe sees.
+    pub fn see(&self, rules: &Rules, masks: &mut [bool], foe: &mut [f32]) {
+        masks.fill(false);
+        for (k, mask) in masks.chunks_mut(ACTIONS).enumerate() {
+            if !self.battle.legal_actions(self.side(k)).is_waiting() {
+                rules.mask(&self.legal(k), &self.own[k], mask);
+            }
+        }
+        rules.inputs.encode(&self.view(1), &rules.tables, foe);
+    }
+
+    /// Plays on to the next decision, the player's action first. Where one
+    /// turns out not to be allowed (a hidden trap), any other will do.
+    pub fn step(&mut self, rules: &Rules, actions: [Option<usize>; 2], obs: &mut [f32]) -> Led {
+        for (k, a) in actions.into_iter().enumerate() {
+            let side = self.side(k);
+            if self.battle.legal_actions(side).is_waiting() {
+                continue;
+            }
+            let choice = a.and_then(|a| rules.choice(&self.legal(k), &self.own[k], a));
+            if choice.is_none_or(|c| self.battle.submit(side, c).is_err()) {
+                let mut rng = BattleRng::new(Seed::fast(u64::from(self.battle.turn())));
+                let c = self.battle.legal_actions(side).sample(&mut rng);
+                if self.battle.submit(side, c).is_err() {
+                    return Led::Refused;
+                }
+            }
+        }
+        self.read(rules, obs)
     }
 }
 
@@ -441,6 +512,8 @@ pub struct Arena {
     pub rules: Rules,
     pub games: Vec<Game>,
     pub looks: Vec<Look>,
+    /// Where the last plays led, for those to go on.
+    pub lines: Vec<Option<Line>>,
     generator: TeamGenerator,
     threads: usize,
 }
@@ -468,7 +541,7 @@ impl Arena {
         let rules = Rules::new();
         let generator = TeamGenerator::new(&rules.format, Mode::Sets).expect("a random format");
         let games = seeds.iter().map(|&s| Game::new(&rules, &generator, s)).collect();
-        Arena { rules, games, looks: Vec::new(), generator, threads: threads.max(1) }
+        Arena { rules, games, looks: Vec::new(), lines: Vec::new(), generator, threads: threads.max(1) }
     }
 
     /// Starts battle `seed` in place of game `k`.
@@ -536,13 +609,44 @@ impl Arena {
         self.looks.iter().flat_map(|l| l.worlds.iter().map(Option::is_some)).collect()
     }
 
-    /// Plays the pairs of choices out.
-    pub fn play_out(&self, plays: &[Play], obs: &mut [f32]) -> Vec<Led> {
-        let mut led = vec![Led::Refused; plays.len()];
+    /// Plays the pairs of choices out, and if asked to `keep`s the battles
+    /// that go on from there as its `lines`, one for each play.
+    pub fn play_out(&mut self, plays: &[Play], keep: bool, obs: &mut [f32]) -> Vec<Led> {
+        let mut led: Vec<(Led, Option<Line>)> = plays.iter().map(|_| (Led::Refused, None)).collect();
         let jobs: Vec<_> = plays.iter().zip(&mut led).zip(obs.chunks_mut(self.size())).collect();
         each(self.threads, jobs, |((p, led), obs)| {
-            *led = self.looks[p.look].play_out(&self.rules, p, obs);
+            let (how, line) = self.looks[p.look].play_out(&self.rules, p, obs);
+            *led = (how, line.filter(|_| keep));
+            if how != Led::On {
+                obs.fill(0.0);
+            }
+        });
+        let (led, lines) = led.into_iter().unzip();
+        self.lines = lines;
+        led
+    }
+
+    /// What both can do next in every line, the player first, and what the
+    /// foe sees; nothing where a line is over.
+    pub fn see(&self, masks: &mut [bool], foe: &mut [f32]) {
+        let jobs: Vec<_> = self.lines.iter().zip(masks.chunks_mut(2 * ACTIONS)).zip(foe.chunks_mut(self.size())).collect();
+        each(self.threads, jobs, |((line, masks), foe)| match line {
+            Some(l) => l.see(&self.rules, masks, foe),
+            None => (masks.fill(false), foe.fill(0.0)).0,
+        });
+    }
+
+    /// Plays every line on by a decision. `Refused` where there was none.
+    pub fn go_on(&mut self, actions: &[[Option<usize>; 2]], obs: &mut [f32]) -> Vec<Led> {
+        let mut led = vec![Led::Refused; self.lines.len()];
+        let (rules, size) = (&self.rules, self.rules.inputs.size());
+        let jobs: Vec<_> = self.lines.iter_mut().zip(actions).zip(&mut led).zip(obs.chunks_mut(size)).collect();
+        each(self.threads, jobs, |(((line, a), led), obs)| {
+            if let Some(l) = line {
+                *led = l.step(rules, *a, obs);
+            }
             if *led != Led::On {
+                *line = None;
                 obs.fill(0.0);
             }
         });
@@ -572,8 +676,21 @@ mod tests {
             for mine in (0..ACTIONS).filter(|&a| look.choices[a].is_some()).step_by(2) {
                 for &foe in foes.iter().step_by(3) {
                     obs.fill(0.0);
-                    led.push(Some(look.play_out(rules, &Play { look: 0, world: w, mine, foe, dice: 0 }, &mut obs)));
+                    let (how, mut line) = look.play_out(rules, &Play { look: 0, world: w, mine, foe, dice: 0 }, &mut obs);
+                    led.push(Some(how));
                     all.extend(obs.iter().map(|x| x.to_bits()));
+                    // And on from there, both with the last thing they can do.
+                    for _ in 0..3 {
+                        let Some(l) = &mut line else { break };
+                        let mut both = [false; 2 * ACTIONS];
+                        l.see(rules, &mut both, &mut obs);
+                        all.extend(obs.iter().map(|x| x.to_bits()).chain(both.iter().map(|&x| u32::from(x))));
+                        let last = |k: usize| both[k * ACTIONS..][..ACTIONS].iter().rposition(|&x| x);
+                        let how = l.step(rules, [last(0), last(1)], &mut obs);
+                        led.push(Some(how));
+                        all.extend(obs.iter().map(|x| x.to_bits()));
+                        line = line.filter(|_| how == Led::On);
+                    }
                 }
             }
         }
