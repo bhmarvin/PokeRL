@@ -239,8 +239,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model")
     p.add_argument("--against", nargs="+", default=["itself", "simple_heuristics"],
-                   help="'itself' (the same model without a search), 'no_clues' (the same search without the clues), "
-                   f"{', '.join(BOTS)} or a saved model")
+                   help="'itself' (the same model without a search), 'search:clues=0' or the like (the same search with "
+                   f"other settings), {', '.join(BOTS)} or a saved model")
     p.add_argument("--games", type=int, default=1000)
     p.add_argument("--plain", action="store_true", help="play the bots without the search too, on the same battles")
     p.add_argument("--time", type=int, default=0, help="only time this many moves")
@@ -258,11 +258,13 @@ def main() -> None:
         print(json.dumps(clock(model, settings, args.time, args.threads)), flush=True)
         return
     for name in args.against:
-        if name == "no_clues":
-            other = Search(model, replace(settings, clues=0), seed=1)
+        if name.startswith("search:"):
+            changed = dict(x.split("=") for x in name[7:].split(","))
+            changed = {k: type(getattr(settings, k))(v) for k, v in changed.items()}
+            other = Search(model, replace(settings, **changed), seed=1)
         else:
             other = Net(model) if name == "itself" else Bot(name) if name in BOTS else Net(load(name, args.device))
-        if args.plain and name not in ("itself", "no_clues"):
+        if args.plain and name != "itself" and not name.startswith("search:"):
             print(json.dumps({"player": "model", "other": name, **play(Net(model), other, args.games, args.seed, args.threads)}), flush=True)
         searcher = Search(model, settings)
         t = time.time()

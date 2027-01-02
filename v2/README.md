@@ -9,6 +9,7 @@ A new start for PokeRL's training, on [pikapro](https://github.com/spedr/pikapro
 | Chances of a foe's hidden moves, item, ability and Tera type | `pokerl-core/src/sets.rs` |
 | The model's inputs (1,612 numbers) | `pokerl-core/src/encode.rs` |
 | The model and self-play training | `pokerl/model.py`, `pokerl/train.py` |
+| What damage, speed and silence say of a foe's hidden item, ability and stats | `pokerl-core/src/clues.rs` |
 | Guesses whole worlds that fit what a player has seen, and plays pairs of moves out in them | `pokerl-core/src/worlds.rs`, `search.rs` |
 | The search, which looks one turn ahead before each move | `pokerl/search.py` |
 | What we change in pikapro | `pikapro.patch`, on commit `bd86e07` |
@@ -36,6 +37,7 @@ cargo test --release -p pokerl-core --features probe
 cargo run --release -p pokerl-core --bin exact 3000 50000
 cargo run --release -p pokerl-core --features probe --bin damage_check 30000 50000
 cargo run --release -p pokerl-core --bin belief_check 1000
+cargo run --release -p pokerl-core --bin clues_check 1500 9000000
 cargo run --release -p pokerl-core --bin worlds 50
 ```
 
@@ -68,7 +70,23 @@ The 13 are 8 coin flips of Shell Side Arm between two equal hits and 5 of Beat U
 | 3 | 1.5 | 86.5% | 94.0% | 97.8% |
 | 4 | 1.1 | | 97.1% | 98.2% |
 
-It counts 60,000 generated teams. It doesn't yet learn from what a foe did *not* do, or from damage dealt and who moved first.
+It counts 60,000 generated teams, and goes only by what a foe has shown.
+
+**Clues** (`clues_check`). The search also learns from what a foe did without saying why: how much damage it dealt and took, who moved first, and what should have happened but didn't (no Leftovers healing, no Life Orb recoil, no hurt from Stealth Rock, a different move under a Choice item). In 1,500 battles between simple heuristics bots, for a foe that hasn't shown its item or ability yet, without the clues and with them:
+
+| | Turns it has been out | First guess right | Chance given to the truth |
+|---|---|---|---|
+| Item | 0 to 1 | 74.0% → 78.9% | 70.2% → 75.2% |
+| | 2 to 3 | 74.8% → **91.4%** | 72.6% → 90.0% |
+| | 4 or more | 79.7% → **97.2%** | 77.8% → 96.3% |
+| Ability | 0 to 1 | 92.6% → 93.7% | 91.6% → 92.8% |
+| | 2 to 3 | 95.4% → 96.4% | 94.7% → 96.0% |
+| | 4 or more | 97.2% → 97.8% | 96.4% → 97.3% |
+| Item, ability and all four moves | 0 to 1 | | 40.0% → 43.0% |
+| | 2 to 3 | | 52.7% → 60.0% |
+| | 4 or more | | 60.2% → 67.2% |
+
+It read 259,811 clues. No set explained 318 of them, which then teach nothing, and 9 spoke clearly against the truth. In battles without a Zoroark it was 142 and 2. Hidden moves and the unseen Pokémon stay guesses: no damage or speed tells of them.
 
 `compare_python.py` runs PokeRL's Python damage calculator over the same attacks (`JSON=cases.jsonl` makes `damage_check` write them).
 
@@ -127,6 +145,17 @@ The search helps every time, and less as the model gets better: a stronger model
 
 Guessing twice as many worlds and trying more moves in each (3.4 times the work) added nothing clear: 70.5% against 69.4%, on the same 1,000 battles.
 
+**Better guesses don't win more games yet.** The table above is from before the search used the clues. With the 2-hour model, over 2,000 games for each number:
+
+| The search | Against itself without the search | Against simple heuristics |
+|---|---|---|
+| guesses by what has been shown (`--clues 0`) | 66.9% (64.8 to 68.9) | 92.4% (91.2 to 93.5) |
+| guesses by the clues too, the default | 68.2% (66.1 to 70.2) | 92.7% (91.5 to 93.8) |
+| is told the true sets of the Pokémon it has seen | 71.5% (69.5 to 73.4) | 92.9% (91.7 to 94.0) |
+| is told the foe's whole team | 72.9% (70.9 to 74.8) | 92.1% (90.8 to 93.2) |
+
+Played directly against each other (`--against search:clues=0`), the search with the clues won **50.5%** (48.3 to 52.6) of 2,000 games against the one without: a tie. The last two rows are a test only, with the truth put in place of the guesses; that code isn't here. They show how little there is to win this way: a few points against itself, and nothing against the bot. The clues stay on because their guesses are clearly more often right and cost nothing to speak of.
+
 Settings tried before that, in 400 games each on other battles, with the win rate against itself and against simple heuristics:
 
 | `--trust` | | |
@@ -142,9 +171,10 @@ Letting the foe answer the player's plan too (`--answer 0.1`) didn't help: 73.0%
 
 What this doesn't show: nothing has played on Showdown or against people, these are small models, and against itself the search knows exactly how its foe thinks, so the bot is the fairer test.
 
-**It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Two tests (`cargo test`) hold it to that:
+**It sees only what the player has seen.** The search takes the player's view and the public log, never the real battle. Three tests (`cargo test`) hold it to that:
 
 * The foe's whole hidden side is swapped for another that fits the same log: sets, unseen Pokémon, exact HP, counters, dice and the move it has already chosen. Every number the search reads stays the same, bit for bit, at 109 decisions of 12 games. The foe's own view did change at all 109.
+* The clues come out the same whether they're read from the engine's log or from one that gives the foe's HP only as the percentage a player sees, over 120 battles.
 * The same battle with the foe's bench in another order reads the same at 84 decisions, over 57 switches of the foe. The engine's log carries each Pokémon's place in its team, which a player never sees.
 
 **The guesses fit** (`worlds`): 19,048 of 19,056 worlds at 2,382 decisions, and one decision had none, where the network's own move is played. A world takes 60 µs to make and a pair of moves 27 µs to play, on one core.

@@ -71,7 +71,10 @@ fn main() {
     let mut scores = [[[Score::default(); 2]; 3]; 3];
     let mut counts = [[0u64; 3]; 3];
     let (mut read, mut puzzles, mut against) = (0u64, 0u64, 0u64);
+    // The same two in battles where nobody brings a Zoroark.
+    let mut plain = (0u64, 0u64);
     for seed in first..first + n {
+        let so_far = (puzzles, against);
         let teams = [generator.team(2 * seed).unwrap(), generator.team(2 * seed + 1).unwrap()];
         let mut b = Battle::new(format.clone(), teams.clone(), BattleOptions::new(Seed::fast(seed))).unwrap();
         let mut public = PublicTracker::new(ViewConfig::new(&format).with_hp(HpReport::Percent));
@@ -201,8 +204,12 @@ fn main() {
             read += u64::from(c.read);
             puzzles += u64::from(c.puzzles);
         }
+        if !teams.iter().flat_map(|t| &t.sets).any(|s| dex.species(s.species).name.starts_with("Zor")) {
+            plain = (plain.0 + puzzles - so_far.0, plain.1 + against - so_far.1);
+        }
     }
     println!("{read} clues read, {puzzles} that no set explains; {against} spoke against the truth");
+    println!("  without a Zoroark on either team: {} and {}", plain.0, plain.1);
     println!("what | turns on the field | cases | first guess right | chance given to the truth | log of it");
     for (what, (s, c)) in ["item", "ability", "whole set"].iter().zip(scores.iter().zip(&counts)) {
         for ((t, s), &c) in ["0-1", "2-3", "4+"].iter().zip(s).zip(c) {
