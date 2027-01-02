@@ -81,17 +81,19 @@ index cc77b87..c902ec2 100644
  #[cfg(feature = "python")]
 diff --git a/crates/pikapro-py/src/pokerl.rs b/crates/pikapro-py/src/pokerl.rs
 new file mode 100644
-index 0000000..1c9600e
+index 0000000..18cba29
 --- /dev/null
 +++ b/crates/pikapro-py/src/pokerl.rs
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,308 @@
 +//! PokeRL's search arena for Python (`pokerl_core::search`), as `_Arena`.
-+//! Its users are `v2/pokerl/search.py` and its tests.
++//! Its users are `v2/pokerl/search.py` and its tests. And a seat in a battle
++//! on a server (`pokerl_core::live`), as `_Seat`, for `v2/pokerl/play.py`.
 +
 +use numpy::{PyReadonlyArray1, PyUntypedArrayMethods};
 +use pyo3::prelude::*;
 +
 +use pikapro::SideId;
++use pokerl_core::live::Seat;
 +use pokerl_core::search::{ACTIONS, Arena, Led, Play};
 +
 +use crate::python::err;
@@ -211,6 +213,56 @@ index 0000000..1c9600e
 +        ))
 +    }
 +
++    /// The same for the decision of a seat in a battle on a server.
++    #[pyo3(signature = (seat, seed, worlds, clues = true))]
++    #[allow(clippy::type_complexity)]
++    fn look_live<'py>(
++        &mut self,
++        py: Python<'py>,
++        seat: &mut PySeat,
++        seed: u64,
++        worlds: usize,
++        clues: bool,
++    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let known = seat.seat.known().filter(|_| seat.seat.asks()).ok_or_else(|| err("the seat isn't asked".into()))?;
++        let (decision, size) = (vec![(known, seat.seat.legal())], self.arena.size());
++        let (mut obs, mut masks, mut asked) =
++            (vec![0.0f32; worlds * size], vec![false; worlds * ACTIONS], vec![false; worlds]);
++        let fits =
++            py.detach(|| self.arena.look_at(decision, &[seed], worlds, clues, &mut obs, &mut masks, &mut asked));
++        Ok((
++            array(py, obs, vec![1, worlds, size])?,
++            array(py, masks, vec![1, worlds, ACTIONS])?,
++            array(py, asked, vec![1, worlds])?,
++            array(py, fits, vec![1, worlds])?,
++        ))
++    }
++
++    /// A seat in a battle on a server; `username` is the player's own.
++    fn seat(&self, username: &str) -> PyResult<PySeat> {
++        Ok(PySeat { seat: Seat::new(&self.arena.rules, username).map_err(err)? })
++    }
++
++    /// Reads what the server says, line by line.
++    fn feed(&self, seat: &mut PySeat, lines: Vec<String>) {
++        for line in lines.iter().flat_map(|l| l.split('\n')) {
++            seat.seat.feed(&self.arena.rules, line);
++        }
++    }
++
++    /// The seat's observation `[1, size]` and mask `[1, 15]`.
++    fn observe_live<'py>(&self, py: Python<'py>, seat: &mut PySeat) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
++        let size = self.arena.size();
++        let (mut obs, mut mask) = (vec![0.0f32; size], vec![false; ACTIONS]);
++        seat.seat.observe(&self.arena.rules, &mut obs, &mut mask);
++        Ok((array(py, obs, vec![1, size])?, array(py, mask, vec![1, ACTIONS])?))
++    }
++
++    /// Chooses an action in the seat: the text for the server.
++    fn choose_live(&self, seat: &mut PySeat, action: usize) -> PyResult<String> {
++        seat.seat.choose(&self.arena.rules, action).map_err(err)
++    }
++
 +    /// Plays out pairs of actions after [`look`](PyArena::look): `look` and
 +    /// `world` say where, `foe` is negative where it has no choice. Returns
 +    /// what the player sees then `[plays, size]`, how each went (0 goes on,
@@ -284,6 +336,48 @@ index 0000000..1c9600e
 +    }
 +}
 +
++/// One player's seat in a battle on a server. Only an arena reads and
++/// plays it.
++#[pyclass(name = "_Seat", module = "pikapro._pikapro")]
++struct PySeat {
++    seat: Seat,
++}
++
++#[pymethods]
++impl PySeat {
++    /// Whether the player must choose now.
++    #[getter]
++    fn asks(&self) -> bool {
++        self.seat.asks()
++    }
++
++    #[getter]
++    fn finished(&self) -> bool {
++        self.seat.session().finished()
++    }
++
++    #[getter]
++    fn turn(&self) -> u16 {
++        self.seat.session().tracker().turn
++    }
++
++    /// What went wrong reading the server, if anything did.
++    fn trouble(&self) -> Vec<String> {
++        let s = self.seat.session();
++        let mut out: Vec<String> = s.error().map(|e| format!("error: {e}")).into_iter().collect();
++        out.extend(s.unknown_line_texts().iter().map(|l| format!("unknown line: {l}")));
++        if self.seat.early > 0 {
++            out.push(format!("{} lines came after the request they belong before", self.seat.early));
++        }
++        out
++    }
++
++    /// What one of pikapro's built-in bots does, as the text for the server.
++    fn builtin(&mut self, name: &str, seed: u64) -> PyResult<String> {
++        self.seat.choose_builtin(name, seed).map_err(err)
++    }
++}
++
 +/// How each play went, and the result of those that ended.
 +fn outcomes(led: &[Led]) -> (Vec<i64>, Vec<f32>) {
 +    led.iter()
@@ -296,6 +390,7 @@ index 0000000..1c9600e
 +}
 +
 +pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
++    m.add_class::<PySeat>()?;
 +    m.add_class::<PyArena>()
 +}
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
@@ -366,6 +461,56 @@ index 1df32ca..4434063 100644
      m.add_function(wrap_pyfunction!(relative_target, m)?)?;
      m.add_function(wrap_pyfunction!(_cross_evaluate, m)?)?;
      m.add_function(wrap_pyfunction!(_episode_teams, m)?)?;
+diff --git a/crates/pikapro-rl/src/session.rs b/crates/pikapro-rl/src/session.rs
+index 70026e9..21e6548 100644
+--- a/crates/pikapro-rl/src/session.rs
++++ b/crates/pikapro-rl/src/session.rs
+@@ -187,6 +187,9 @@ pub struct ChannelSession {
+     unknown: Vec<String>,
+     error: Option<String>,
+     events: Vec<BattleEvent>,
++    /// Every event since [`ChannelSession::take_events`], if it was ever
++    /// asked for ([`ChannelSession::keep_events`]).
++    kept: Option<Vec<BattleEvent>>,
+     /// The series this game is part of ([`ChannelSession::set_series`]),
+     /// wins by side; once the game ended, with its result recorded.
+     series: Option<Series>,
+@@ -261,6 +264,7 @@ impl ChannelSession {
+             unknown: Vec::new(),
+             error: None,
+             events: Vec::new(),
++            kept: None,
+             series: None,
+             recorded: None,
+             settled: None,
+@@ -474,6 +478,17 @@ impl ChannelSession {
+         self.release_held();
+     }
+ 
++    /// From now on keeps the events the lines say, for
++    /// [`ChannelSession::take_events`].
++    pub fn keep_events(&mut self) {
++        self.kept.get_or_insert_default();
++    }
++
++    /// The events read since the last call, in order: what the tracker read.
++    pub fn take_events(&mut self) -> Vec<BattleEvent> {
++        self.kept.as_mut().map(core::mem::take).unwrap_or_default()
++    }
++
+     /// Feeds several lines.
+     pub fn feed_many<S: AsRef<str>>(&mut self, lines: &[S]) {
+         for l in lines {
+@@ -510,6 +525,9 @@ impl ChannelSession {
+         for e in &self.events {
+             self.tracker.apply(e);
+         }
++        if let Some(kept) = &mut self.kept {
++            kept.extend_from_slice(&self.events);
++        }
+         if !self.events.is_empty() {
+             self.fresh = false;
+         }
 diff --git a/crates/pikapro/Cargo.toml b/crates/pikapro/Cargo.toml
 index cc12c3d..3b26993 100644
 --- a/crates/pikapro/Cargo.toml
