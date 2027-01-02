@@ -1,0 +1,28 @@
+[package]
+name = "pokerl-core"
+description = "PokeRL's battle rebuilder and model inputs, on pikapro"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+# Built inside pikapro's workspace, which v2/setup_pikapro.py clones next to
+# this folder (so one lock file and one build cover both).
+workspace = "../.pikapro"
+
+[dependencies]
+pikapro = { path = "../.pikapro/crates/pikapro" }
+pikapro-data = { path = "../.pikapro/crates/pikapro-data" }
+pikapro-protocol = { path = "../.pikapro/crates/pikapro-protocol" }
+pikapro-rl = { path = "../.pikapro/crates/pikapro-rl" }
+pikapro-teams = { path = "../.pikapro/crates/pikapro-teams" }
+pikapro-view = { path = "../.pikapro/crates/pikapro-view" }
+
+[features]
+probe = ["pikapro/probe"]
+
+[[bin]]
+name = "damage_check"
+required-features = ["probe"]
+
+[lints]
+workspace = true
