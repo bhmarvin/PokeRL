@@ -9,6 +9,7 @@
 //!   battle to have gone as it did.
 //! * [`worlds`]: guesses whole battles that fit what one player has seen.
 //! * [`search`]: plays choices out in those, for a search.
+//! * [`live`]: reads a real battle's text for it.
 
 pub mod clues;
 pub mod damage;
@@ -16,6 +17,7 @@ pub mod encode;
 pub mod facts;
 pub mod guess;
 pub mod ledger;
+pub mod live;
 pub mod rebuild;
 pub mod search;
 pub mod sets;

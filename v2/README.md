@@ -12,6 +12,8 @@ A new start for PokeRL's training, on [pikapro](https://github.com/spedr/pikapro
 | What damage, speed and silence say of a foe's hidden item, ability and stats | `pokerl-core/src/clues.rs` |
 | Guesses whole worlds that fit what a player has seen, and plays pairs of moves out in them | `pokerl-core/src/worlds.rs`, `search.rs` |
 | The search, which looks a few turns ahead before each move | `pokerl/search.py` |
+| Reads a battle from a Showdown server's text, as one player | `pokerl-core/src/live.rs` |
+| Plays a person on a Showdown server | `pokerl/play.py` |
 | What we change in pikapro | `pikapro.patch`, on commit `bd86e07` |
 
 ## Setup
@@ -200,3 +202,61 @@ What this doesn't show: nothing has played on Showdown or against people, these 
 * The same battle with the foe's bench in another order reads the same at 84 decisions, over 57 switches of the foe. The engine's log carries each Pokémon's place in its team, which a player never sees.
 
 **The guesses fit** (`worlds`): 19,048 of 19,056 worlds at 2,382 decisions, and one decision had none, where the network's own move is played. A world takes 60 µs to make and a pair of moves 27 µs to play, on one core.
+
+## Playing against it
+
+`pokerl/play.py` joins a Showdown server and takes gen 9 random battle challenges from the names you give it. It leaves everyone else's alone, never looks for a game itself, goes back to a battle after a lost connection, and stays for the next one. Ctrl+C stops it. Besides the setup above it needs `poke-env` and `requests`.
+
+**On Showdown itself**, from any phone or computer:
+
+```
+python v2/pokerl/play.py runs/v2/model.pt --accept YourName --server official
+```
+
+Then challenge **Sparring Bot v2** to a `[Gen 9] Random Battle`. The bot joins without an account, under a name nobody has registered (`--name` changes it). If Showdown won't give it that name, it stops and says so. This follows Showdown's published source but **hasn't been tried on the official server yet**.
+
+**On your own computer**, with the small server that comes with pikapro:
+
+```
+cd v2/.pikapro
+cargo run --profile release-server -p pikapro-showdown-server
+```
+
+and in a second window, from the repository's folder:
+
+```
+python v2/pokerl/play.py runs/v2/model.pt --accept YourName
+```
+
+That server has no web page of its own: it's what the tests below play on.
+
+### On Windows
+
+None of this has been run on Windows yet. In PowerShell, with [Git](https://git-scm.com), [Rust](https://rustup.rs) (its installer also asks for Microsoft's C++ build tools) and Python 3.10 or later:
+
+```
+git clone -b claude/v2-play https://github.com/bhmarvin/pokerl.git
+cd pokerl
+py -m venv .venv
+.venv\Scripts\python -m pip install torch numpy requests poke-env==0.13.0
+.venv\Scripts\python v2\setup_pikapro.py
+.venv\Scripts\python -m pip install .\v2\.pikapro\crates\pikapro-py
+.venv\Scripts\python v2\pokerl\play.py model.pt --accept YourName --server official
+```
+
+`model.pt` is the trained model; it isn't in the repository. The bot thinks on the processor, so the graphics card doesn't matter here.
+
+### Checks
+
+**It sees the same game** (`cargo test`, `live.rs`). The bot learned from battles inside the engine, and on a server it gets text. So battles are played both ways at once, and at every decision the text must give the same inputs, the same allowed moves, the same clues and the same search, bit for bit. Over 500 battles between simple heuristics bots that was so at all 22,677 decisions, 5,687 of which the search looked into. One battle stopped early there, where a hidden trap refused a switch. The text is pikapro's own rendering of Showdown's format: no log from the official server has been read.
+
+**It plays** (`play_check.py`, with the server above running). The 2-hour model with its search, over the websocket, one challenge after another:
+
+| Against | Games | Won |
+|---|---|---|
+| pikapro's simple heuristics | 400 | **94.2%** (91.5 to 96.1); 94.0% inside the engine, above |
+| poke-env's own simple heuristics player | 300 | **92.3%** (88.8 to 94.8) |
+
+The server refused none of its choices, and no request went unanswered. A move took about 100 ms on one core.
+
+Also there: it leaves a stranger's challenge and another format alone, and after losing its connection mid-battle it comes back and finishes.

@@ -10,6 +10,7 @@
 use pikapro::{
     Battle, BattleEvent, BattleOptions, BattleRng, Choice, ChoiceError, Format, LegalActions, Seed, SideId, SlotAction, Team,
 };
+use pikapro_data::MoveId;
 use pikapro_rl::encode::Encoder;
 use pikapro_rl::env::{hides, shown};
 use pikapro_rl::policy::Policy;
@@ -38,6 +39,19 @@ fn mix(parts: &[u64]) -> u64 {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
     })
+}
+
+/// The move a choice uses, if it is one.
+fn move_of(choice: Choice, own: &OwnOverlay) -> Option<MoveId> {
+    match choice {
+        Choice::Actions(x) => match x[0] {
+            SlotAction::Move { index, .. } => {
+                own.mons.iter().find(|m| m.active).and_then(|m| m.moves.get(index as usize).copied())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Everything one player knows at a decision, and nothing else: what the
@@ -170,7 +184,17 @@ impl Rules {
         Sampler::new(&self.format, known.view(), &known.ledger, clues, &known.team, self.pool)
     }
 
-    fn mask(&self, legal: &LegalActions, own: &OwnOverlay, out: &mut [bool]) {
+    /// The network's numbers for a view.
+    pub fn encode(&self, view: &PlayerView<'_>, obs: &mut [f32]) {
+        self.inputs.encode(view, &self.tables, obs);
+    }
+
+    /// The move that an action chooses, if it is one.
+    pub(crate) fn chosen_move(&self, legal: &LegalActions, own: &OwnOverlay, action: usize) -> Option<MoveId> {
+        move_of(self.choice(legal, own, action)?, own)
+    }
+
+    pub(crate) fn mask(&self, legal: &LegalActions, own: &OwnOverlay, out: &mut [bool]) {
         self.space.fill_player_mask(MaskLayout::Factored, SwitchBy::Position, legal, own, out);
     }
 
@@ -329,7 +353,7 @@ impl Line {
 /// One real battle.
 #[derive(Debug)]
 pub struct Game {
-    battle: Battle,
+    pub(crate) battle: Battle,
     teams: [Team; 2],
     public: PublicTracker,
     ledger: Ledger,
@@ -337,6 +361,9 @@ pub struct Game {
     own: [OwnOverlay; 2],
     own_team: [OwnTeam; 2],
     rng: [BattleRng; 2],
+    /// The whole battle so far, for the tests of [`live`](crate::live).
+    #[cfg(test)]
+    pub(crate) log: Vec<BattleEvent>,
     /// Choices refused for what the player couldn't know.
     pub refused: u32,
     /// Choices no request allowed: a mistake of the caller's.
@@ -364,6 +391,8 @@ impl Game {
             own: [OwnOverlay::default(); 2],
             own_team,
             rng: [3, 4].map(|k| BattleRng::new(Seed::fast(mix(&[seed, k])))),
+            #[cfg(test)]
+            log: Vec::new(),
             refused: 0,
             illegal: 0,
         };
@@ -374,6 +403,8 @@ impl Game {
     /// Reads what the log and the requests say now.
     fn read(&mut self, rules: &Rules) {
         let events: Vec<BattleEvent> = self.battle.drain_events().collect();
+        #[cfg(test)]
+        self.log.extend_from_slice(&events);
         for e in &events {
             for (c, own) in self.clues.iter_mut().zip(&self.own) {
                 c.apply(&rules.format, rules.pool, e, &self.public, &self.ledger, own);
@@ -396,7 +427,7 @@ impl Game {
     }
 
     /// What `me` can choose, as its request shows it.
-    fn legal(&self, me: SideId) -> LegalActions {
+    pub(crate) fn legal(&self, me: SideId) -> LegalActions {
         shown(&self.battle, &self.own[me.index()], &self.public, me)
     }
 
@@ -418,7 +449,7 @@ impl Game {
         }
     }
 
-    fn observe(&self, rules: &Rules, me: SideId, obs: &mut [f32], mask: &mut [bool]) {
+    pub(crate) fn observe(&self, rules: &Rules, me: SideId, obs: &mut [f32], mask: &mut [bool]) {
         let view = PlayerView::new(me, &self.public, &self.own[me.index()]).with_team(&self.own_team[me.index()]);
         rules.inputs.encode(&view, &rules.tables, obs);
         mask.fill(false);
@@ -428,7 +459,7 @@ impl Game {
     }
 
     /// What `policy` does as `me`.
-    fn ask(&mut self, rules: &Rules, me: SideId, policy: &dyn Policy) -> Option<usize> {
+    pub(crate) fn ask(&mut self, rules: &Rules, me: SideId, policy: &dyn Policy) -> Option<usize> {
         let legal = self.legal(me);
         let k = me.index();
         let view = PlayerView::new(me, &self.public, &self.own[k]).with_team(&self.own_team[k]);
@@ -439,7 +470,7 @@ impl Game {
     }
 
     /// Both players' actions, where they have one to make.
-    fn step(&mut self, rules: &Rules, actions: [Option<usize>; 2]) {
+    pub(crate) fn step(&mut self, rules: &Rules, actions: [Option<usize>; 2]) {
         for me in SideId::BOTH {
             let Some(a) = actions[me.index()].filter(|_| self.asks(me)) else { continue };
             let legal = self.legal(me);
@@ -448,15 +479,7 @@ impl Game {
                 self.illegal += 1;
                 legal.sample(&mut self.rng[me.index()])
             });
-            self.clues[me.index()].choose(match choice {
-                Choice::Actions(x) => match x[0] {
-                    SlotAction::Move { index, .. } => {
-                        own.mons.iter().find(|m| m.active).and_then(|m| m.moves.get(index as usize).copied())
-                    }
-                    _ => None,
-                },
-                _ => None,
-            });
+            self.clues[me.index()].choose(move_of(choice, own));
             match self.battle.submit(me, choice) {
                 Ok(_) => {}
                 Err(ChoiceError::IllegalAction { slot }) if hides(own) => {
@@ -500,6 +523,8 @@ impl Game {
             own,
             own_team,
             rng: [6, 7].map(|k| BattleRng::new(Seed::fast(k))),
+            #[cfg(test)]
+            log: Vec::new(),
             refused: 0,
             illegal: 0,
         }
@@ -587,19 +612,37 @@ impl Arena {
         masks: &mut [bool],
         asked: &mut [bool],
     ) -> Vec<bool> {
+        let decisions = who.iter().map(|&k| {
+            let (game, me) = (&self.games[k / 2], SideId::BOTH[k % 2]);
+            (game.known(me), game.legal(me))
+        });
+        self.look_at(decisions.collect(), seeds, worlds, clues, obs, masks, asked)
+    }
+
+    /// The same for decisions of any battle, each what its player knows and
+    /// what its request shows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn look_at(
+        &mut self,
+        decisions: Vec<(Known, LegalActions)>,
+        seeds: &[u64],
+        worlds: usize,
+        clues: bool,
+        obs: &mut [f32],
+        masks: &mut [bool],
+        asked: &mut [bool],
+    ) -> Vec<bool> {
         let rules = &self.rules;
-        let mut looks: Vec<Option<Look>> = who.iter().map(|_| None).collect();
+        let mut looks: Vec<Option<Look>> = decisions.iter().map(|_| None).collect();
         let size = rules.inputs.size();
-        let jobs: Vec<_> = who
-            .iter()
+        let jobs: Vec<_> = decisions
+            .into_iter()
             .zip(seeds)
             .zip(&mut looks)
             .zip(obs.chunks_mut(size * worlds).zip(masks.chunks_mut(ACTIONS * worlds)).zip(asked.chunks_mut(worlds)))
             .collect();
-        let games = &self.games;
-        each(self.threads, jobs, |(((&k, &seed), look), ((obs, masks), asked))| {
-            let (game, me) = (&games[k / 2], SideId::BOTH[k % 2]);
-            let l = Look::new(rules, game.known(me), &game.legal(me), worlds, seed, clues);
+        each(self.threads, jobs, |((((known, legal), &seed), look), ((obs, masks), asked))| {
+            let l = Look::new(rules, known, &legal, worlds, seed, clues);
             for (w, ((obs, mask), asked)) in obs.chunks_mut(size).zip(masks.chunks_mut(ACTIONS)).zip(asked).enumerate() {
                 *asked = l.foe(rules, w, obs, mask);
             }
@@ -655,7 +698,7 @@ impl Arena {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use pikapro_rl::session::policy_by_name;
 
@@ -663,7 +706,7 @@ mod tests {
 
     /// Everything a search reads at a decision: the foe's side of each
     /// world, and where some pairs of choices lead.
-    fn reading(rules: &Rules, known: Known, legal: &LegalActions, seed: u64) -> (Vec<u32>, Vec<Option<Led>>) {
+    pub(crate) fn reading(rules: &Rules, known: Known, legal: &LegalActions, seed: u64) -> (Vec<u32>, Vec<Option<Led>>) {
         let size = rules.inputs.size();
         let look = Look::new(rules, known, legal, WORLDS, seed, true);
         let (mut all, mut led) = (Vec::new(), Vec::new());
