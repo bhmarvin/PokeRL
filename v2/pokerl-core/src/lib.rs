@@ -5,9 +5,12 @@
 //! * [`damage`]: Showdown's damage formula on plain facts, for the model's
 //!   inputs.
 //! * [`facts`]: those facts, read from a battle.
+//! * [`clues`]: what a foe's hidden item, ability and stats must be for the
+//!   battle to have gone as it did.
 //! * [`worlds`]: guesses whole battles that fit what one player has seen.
 //! * [`search`]: plays choices out in those, for a search.
 
+pub mod clues;
 pub mod damage;
 pub mod encode;
 pub mod facts;

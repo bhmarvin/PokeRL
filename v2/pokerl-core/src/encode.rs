@@ -208,21 +208,7 @@ fn row<'a>(ctx: &ViewCtx<'a>, sets: &SetTable, side: usize, mon: MonRef<'a>) -> 
     f.fainted = ctx.sides[side].fainted;
     f.fallen = f.fainted.min(5);
     if let Some(x) = active {
-        let has = |bit| x.volatiles.has(bit);
-        f.boosts = x.boosts;
-        f.fallen = x.counters.fallen;
-        f.flash_fire = has(V::FLASH_FIRE);
-        f.charge = has(V::CHARGE);
-        f.paradox = x.boosted_stat.map(|b| b as u8);
-        f.slow_start = has(V::SLOW_START);
-        f.minimized = has(V::MINIMIZE);
-        f.glaive_rush = has(V::GLAIVE_RUSH);
-        f.smack_down = has(V::SMACK_DOWN);
-        f.ingrain = has(V::INGRAIN);
-        f.magnet_rise = has(V::MAGNET_RISE);
-        f.focused = has(V::FOCUS_ENERGY);
-        f.type_changed = has(V::TYPE_CHANGE);
-        f.charging = has(V::CHARGING);
+        facts::on_field(&mut f, x);
         f.unburden = ability_id == a::UNBURDEN && matches!(mon.item(), ItemState::Gone { .. });
     }
     Some(Row { mon, species, fighter: f, belief, moves, ability, item, scarf })

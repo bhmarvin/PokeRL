@@ -25,7 +25,7 @@ fn main() {
         let m = who.len() * k;
         let (mut obs, mut mask, mut asked) = (vec![0.0; m * size], vec![false; m * ACTIONS], vec![false; m]);
         let t = Instant::now();
-        let fits = a.look(&who, &vec![n; who.len()], k, &mut obs, &mut mask, &mut asked);
+        let fits = a.look(&who, &vec![n; who.len()], k, true, &mut obs, &mut mask, &mut asked);
         guess += t.elapsed().as_secs_f64();
         looks += who.len();
         worlds += fits.iter().filter(|x| **x).count();

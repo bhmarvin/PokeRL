@@ -5,7 +5,7 @@ use pikapro::state::{MoveResult, Volatiles, Weather};
 use pikapro::{BattleState, Position, SideId};
 use pikapro_data::gen9::abilities as a;
 use pikapro_data::{AbilityId, Dex, Stat, Type};
-use pikapro_view::StatusKind;
+use pikapro_view::{ActiveView, PublicVolatiles as V, StatusKind};
 
 use crate::damage::{Fighter, Scene};
 
@@ -56,6 +56,26 @@ pub fn fighter(dex: &Dex, state: &BattleState, pos: Position) -> Fighter {
         charging: m.volatiles.has(Volatiles::TWO_TURN_MOVE),
         ..Fighter::new(dex, species, m.level, stats, m.max_hp())
     }
+}
+
+/// What the log shows of a Pokémon on the field (its stages and conditions),
+/// put into `f`.
+pub fn on_field(f: &mut Fighter, x: &ActiveView) {
+    let has = |bit| x.volatiles.has(bit);
+    f.boosts = x.boosts;
+    f.fallen = x.counters.fallen;
+    f.flash_fire = has(V::FLASH_FIRE);
+    f.charge = has(V::CHARGE);
+    f.paradox = x.boosted_stat.map(|b| b as u8);
+    f.slow_start = has(V::SLOW_START);
+    f.minimized = has(V::MINIMIZE);
+    f.glaive_rush = has(V::GLAIVE_RUSH);
+    f.smack_down = has(V::SMACK_DOWN);
+    f.ingrain = has(V::INGRAIN);
+    f.magnet_rise = has(V::MAGNET_RISE);
+    f.focused = has(V::FOCUS_ENERGY);
+    f.type_changed = has(V::TYPE_CHANGE);
+    f.charging = has(V::CHARGING);
 }
 
 /// The bits of `side`'s Pokémon in the engine's `damaged_by`.

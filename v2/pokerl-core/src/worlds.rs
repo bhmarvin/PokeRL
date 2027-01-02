@@ -7,6 +7,7 @@
 //! generated teams, so a set is drawn as often as the generator makes it
 //! among those that fit what has been shown.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use pikapro::rebuild::{QueuedAction, QueuedKind, fresh_pokemon};
@@ -20,6 +21,7 @@ use pikapro_view::{
     StatusKind, TurnAction,
 };
 
+use crate::clues::{Clues, Kind, hp_range};
 use crate::guess::{Guess, MonGuess};
 use crate::ledger::Ledger;
 
@@ -34,6 +36,9 @@ pub struct SetPool {
     sets: Vec<PokemonSet>,
     /// By the species its details show, the sets of it.
     of: Vec<Vec<u32>>,
+    /// The different [`Kind`]s of each of those lists, and every set's.
+    kinds: Vec<Vec<Kind>>,
+    kind: Vec<u16>,
 }
 
 impl SetPool {
@@ -60,7 +65,26 @@ impl SetPool {
         for (k, s) in sets.iter().enumerate() {
             of[details_species(s.species).0 as usize].push(k as u32);
         }
-        SetPool { sets, of }
+        let mut kind = vec![0; sets.len()];
+        let kinds = of
+            .iter()
+            .map(|list| {
+                let mut kinds: Vec<Kind> = Vec::new();
+                let mut alike: HashMap<_, u16> = HashMap::new();
+                for &k in list {
+                    let s = &sets[k as usize];
+                    kind[k as usize] = *alike.entry((s.item, s.ability, s.investment, s.nature, s.level)).or_insert_with(|| {
+                        let new = Kind::of(format, s);
+                        kinds.iter().position(|x| *x == new).unwrap_or_else(|| {
+                            kinds.push(new);
+                            kinds.len() - 1
+                        }) as u16
+                    });
+                }
+                kinds
+            })
+            .collect();
+        SetPool { sets, of, kinds, kind }
     }
 
     /// The pool of Gen 9 random battles, made on first use (a few seconds)
@@ -74,9 +98,13 @@ impl SetPool {
     /// or those of the forme it changed from (the one with the closest name,
     /// so Ogerpon-Wellspring-Tera is an Ogerpon-Wellspring).
     fn of(&self, dex: &Dex, species: SpeciesId) -> &[u32] {
-        let own = &self.of[species.0 as usize];
-        if !own.is_empty() {
-            return own;
+        self.home(dex, species).map_or(&[], |s| &self.of[s as usize])
+    }
+
+    /// The species those sets are listed under.
+    pub fn home(&self, dex: &Dex, species: SpeciesId) -> Option<u16> {
+        if !self.of[species.0 as usize].is_empty() {
+            return Some(species.0);
         }
         let shown = dex.species(species);
         let alike = |s: SpeciesId| {
@@ -86,7 +114,22 @@ impl SetPool {
             .map(SpeciesId)
             .filter(|&s| !self.of[s.0 as usize].is_empty() && dex.species(s).base_species == shown.base_species)
             .max_by_key(|&s| (alike(s), std::cmp::Reverse(s.0)))
-            .map_or(&[], |s| &self.of[s.0 as usize])
+            .map(|s| s.0)
+    }
+
+    /// The different kinds of the sets listed under `home`.
+    pub fn kinds(&self, home: u16) -> &[Kind] {
+        &self.kinds[home as usize]
+    }
+
+    pub fn set(&self, k: u32) -> &PokemonSet {
+        &self.sets[k as usize]
+    }
+
+    /// How well each of `sets`, of one Pokémon, explains what `weights` of
+    /// its kinds say.
+    pub fn weigh(&self, sets: &[u32], weights: Option<&[f32]>) -> Vec<f32> {
+        sets.iter().map(|&k| weights.and_then(|w| w.get(self.kind[k as usize] as usize)).copied().unwrap_or(1.0)).collect()
     }
 
     /// The sets that fit what `r` shows best: all of it if any set does.
@@ -109,6 +152,18 @@ impl SetPool {
     }
 }
 
+/// A foe's Pokémon that has been on the field.
+#[derive(Debug)]
+struct Seen {
+    row: u8,
+    /// Its identity.
+    id: u8,
+    /// The sets that fit what it has shown, and the running sum of how well
+    /// each explains the rest.
+    sets: Vec<u32>,
+    sums: Vec<f32>,
+}
+
 /// What a player knows at a decision, with what follows from it for every
 /// guess: made once, sampled many times.
 #[derive(Debug)]
@@ -118,14 +173,20 @@ pub struct Sampler<'a> {
     ledger: &'a Ledger,
     team: &'a Team,
     pool: &'a SetPool,
-    /// The foe's Pokémon seen so far: row, identity and the sets that fit,
-    /// the one on the field first.
-    seen: Vec<(u8, u8, Vec<u32>)>,
+    /// The foe's Pokémon seen so far, the one on the field first.
+    seen: Vec<Seen>,
 }
 
 impl<'a> Sampler<'a> {
     /// For the player of `view`, whose own team is `team`.
-    pub fn new(format: &'a Format, view: PlayerView<'a>, ledger: &'a Ledger, team: &'a Team, pool: &'a SetPool) -> Sampler<'a> {
+    pub fn new(
+        format: &'a Format,
+        view: PlayerView<'a>,
+        ledger: &'a Ledger,
+        clues: Option<&Clues>,
+        team: &'a Team,
+        pool: &'a SetPool,
+    ) -> Sampler<'a> {
         let foe = view.me.foe();
         let side = view.foe_side();
         let front = side.slots[0].row;
@@ -141,7 +202,15 @@ impl<'a> Sampler<'a> {
         };
         let seen = rows
             .into_iter()
-            .filter_map(|row| Some((row, id(row)?, pool.fitting(format.dex, side.mon(row)?))))
+            .filter_map(|row| {
+                let sets = pool.fitting(format.dex, side.mon(row)?);
+                let mut sums = pool.weigh(&sets, clues.and_then(|c| c.weights(row)));
+                sums.iter_mut().fold(0.0, |sum, w| {
+                    *w += sum;
+                    *w
+                });
+                Some(Seen { row, id: id(row)?, sets, sums })
+            })
             .collect();
         Sampler { format, view, ledger, team, pool, seen }
     }
@@ -194,11 +263,14 @@ impl<'a> Sampler<'a> {
         let dex = self.format.dex;
         let side = self.view.foe_side();
         let mut out = Vec::with_capacity(6);
-        for (k, (row, id, sets)) in self.seen.iter().enumerate() {
+        for (k, Seen { row, id, sets, sums }) in self.seen.iter().enumerate() {
             let r = &side.mons[*row as usize];
             let mut set = match sets.len() {
                 0 => PokemonSet::new(r.details_species),
-                n => self.pool.sets[sets[rng.random(n as u32) as usize] as usize].clone(),
+                n => {
+                    let at = rng.random(1 << 24) as f32 / (1 << 24) as f32 * sums[n - 1];
+                    self.pool.sets[sets[sums.partition_point(|&s| s <= at).min(n - 1)] as usize].clone()
+                }
             };
             set.level = r.level;
             set.gender = Some(r.gender);
@@ -363,9 +435,6 @@ fn hp(shown: HpView, max: u16, rng: &mut BattleRng) -> u16 {
     if !shown.is_known() || shown.hp >= shown.max {
         return max;
     }
-    let (p, max) = (u32::from(shown.hp), u32::from(max));
-    // It shows the percentage rounded up, and never 100 when hurt.
-    let high = if p >= 99 { max - 1 } else { p * max / 100 };
-    let low = (p.saturating_sub(1) * max / 100 + 1).min(high.max(1));
-    rng.random_range(low, high.max(low) + 1).clamp(1, max) as u16
+    let (low, high) = hp_range(shown.hp, max);
+    rng.random_range(u32::from(low), u32::from(high) + 1).clamp(1, u32::from(max)) as u16
 }

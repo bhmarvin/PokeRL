@@ -19,6 +19,7 @@ use pikapro_rl::vec::{MaskLayout, SwitchBy};
 use pikapro_teams::{Mode, TeamGenerator};
 use pikapro_view::{HpReport, OwnOverlay, OwnTeam, PlayerView, PublicTracker, Unavailable, ViewConfig};
 
+use crate::clues::Clues;
 use crate::encode::Inputs;
 use crate::ledger::Ledger;
 use crate::rebuild::rebuild;
@@ -47,6 +48,8 @@ pub struct Known {
     /// The log both players see.
     pub public: PublicTracker,
     pub ledger: Ledger,
+    /// What the battle so far says of the foe's hidden sets.
+    pub clues: Clues,
     /// The player's own request and team.
     pub own: OwnOverlay,
     pub own_team: OwnTeam,
@@ -132,7 +135,7 @@ pub struct Rules {
     pub space: ActionSpace,
     pub inputs: Inputs,
     tables: Tables,
-    pool: &'static SetPool,
+    pub pool: &'static SetPool,
 }
 
 impl std::fmt::Debug for Rules {
@@ -160,8 +163,11 @@ impl Rules {
         }
     }
 
-    pub fn sampler<'a>(&'a self, known: &'a Known) -> Sampler<'a> {
-        Sampler::new(&self.format, known.view(), &known.ledger, &known.team, self.pool)
+    /// Draws whole foe teams for what is `known`; without `clues`, every
+    /// set that fits what has been shown is as good as another.
+    pub fn sampler<'a>(&'a self, known: &'a Known, clues: bool) -> Sampler<'a> {
+        let clues = clues.then_some(&known.clues);
+        Sampler::new(&self.format, known.view(), &known.ledger, clues, &known.team, self.pool)
     }
 
     fn mask(&self, legal: &LegalActions, own: &OwnOverlay, out: &mut [bool]) {
@@ -185,10 +191,10 @@ pub struct Look {
 
 impl Look {
     /// Guesses `worlds` worlds. `legal` is what the player's request shows.
-    pub fn new(rules: &Rules, known: Known, legal: &LegalActions, worlds: usize, seed: u64) -> Look {
+    pub fn new(rules: &Rules, known: Known, legal: &LegalActions, worlds: usize, seed: u64, clues: bool) -> Look {
         let choices = core::array::from_fn(|a| rules.choice(legal, &known.own, a));
         let worlds = {
-            let sampler = rules.sampler(&known);
+            let sampler = rules.sampler(&known, clues);
             (0..worlds as u64).map(|w| known.world(rules, &sampler, mix(&[seed, w]))).collect()
         };
         Look { known, choices, worlds, seed }
@@ -256,6 +262,7 @@ pub struct Game {
     teams: [Team; 2],
     public: PublicTracker,
     ledger: Ledger,
+    clues: [Clues; 2],
     own: [OwnOverlay; 2],
     own_team: [OwnTeam; 2],
     rng: [BattleRng; 2],
@@ -279,6 +286,7 @@ impl Game {
         let own_team = SideId::BOTH.map(|s| OwnTeam::from_team(&teams[s.index()], &rules.format));
         let mut g = Game {
             battle,
+            clues: SideId::BOTH.map(|s| Clues::new(&rules.format, s, &teams[s.index()])),
             teams,
             public: PublicTracker::new(ViewConfig::new(&rules.format).with_hp(HpReport::Percent)),
             ledger: Ledger::new(),
@@ -288,14 +296,17 @@ impl Game {
             refused: 0,
             illegal: 0,
         };
-        g.read();
+        g.read(rules);
         g
     }
 
     /// Reads what the log and the requests say now.
-    fn read(&mut self) {
+    fn read(&mut self, rules: &Rules) {
         let events: Vec<BattleEvent> = self.battle.drain_events().collect();
         for e in &events {
+            for (c, own) in self.clues.iter_mut().zip(&self.own) {
+                c.apply(&rules.format, rules.pool, e, &self.public, &self.ledger, own);
+            }
             self.public.apply(e);
             self.ledger.apply(e, &self.public);
         }
@@ -329,6 +340,7 @@ impl Game {
             me,
             public: self.public,
             ledger: self.ledger,
+            clues: self.clues[me.index()].clone(),
             own: self.own[me.index()],
             own_team: self.own_team[me.index()],
             team: self.teams[me.index()].clone(),
@@ -365,6 +377,15 @@ impl Game {
                 self.illegal += 1;
                 legal.sample(&mut self.rng[me.index()])
             });
+            self.clues[me.index()].choose(match choice {
+                Choice::Actions(x) => match x[0] {
+                    SlotAction::Move { index, .. } => {
+                        own.mons.iter().find(|m| m.active).and_then(|m| m.moves.get(index as usize).copied())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
             match self.battle.submit(me, choice) {
                 Ok(_) => {}
                 Err(ChoiceError::IllegalAction { slot }) if hides(own) => {
@@ -385,7 +406,7 @@ impl Game {
             }
         }
         if !self.battle.events().is_empty() || self.battle.is_over() {
-            self.read();
+            self.read(rules);
         }
     }
 
@@ -404,6 +425,7 @@ impl Game {
             teams: self.teams.clone(),
             public: self.public,
             ledger: self.ledger,
+            clues: self.clues.clone(),
             own,
             own_team,
             rng: [6, 7].map(|k| BattleRng::new(Seed::fast(k))),
@@ -487,6 +509,7 @@ impl Arena {
         who: &[usize],
         seeds: &[u64],
         worlds: usize,
+        clues: bool,
         obs: &mut [f32],
         masks: &mut [bool],
         asked: &mut [bool],
@@ -503,7 +526,7 @@ impl Arena {
         let games = &self.games;
         each(self.threads, jobs, |(((&k, &seed), look), ((obs, masks), asked))| {
             let (game, me) = (&games[k / 2], SideId::BOTH[k % 2]);
-            let l = Look::new(rules, game.known(me), &game.legal(me), worlds, seed);
+            let l = Look::new(rules, game.known(me), &game.legal(me), worlds, seed, clues);
             for (w, ((obs, mask), asked)) in obs.chunks_mut(size).zip(masks.chunks_mut(ACTIONS)).zip(asked).enumerate() {
                 *asked = l.foe(rules, w, obs, mask);
             }
@@ -538,7 +561,7 @@ mod tests {
     /// world, and where some pairs of choices lead.
     fn reading(rules: &Rules, known: Known, legal: &LegalActions, seed: u64) -> (Vec<u32>, Vec<Option<Led>>) {
         let size = rules.inputs.size();
-        let look = Look::new(rules, known, legal, WORLDS, seed);
+        let look = Look::new(rules, known, legal, WORLDS, seed, true);
         let (mut all, mut led) = (Vec::new(), Vec::new());
         let (mut obs, mut mask) = (vec![0.0; size], [false; ACTIONS]);
         for w in 0..WORLDS {
@@ -576,7 +599,7 @@ mod tests {
                 for me in SideId::BOTH.into_iter().filter(|&me| g.asks(me) && n % 5 == seed % 5) {
                     let real = reading(&rules, g.known(me), &g.legal(me), n);
                     let sampler_known = g.known(me);
-                    let Some(w) = sampler_known.world(&rules, &rules.sampler(&sampler_known), 99 + n) else { continue };
+                    let Some(w) = sampler_known.world(&rules, &rules.sampler(&sampler_known, true), 99 + n) else { continue };
                     let swapped = g.with_hidden_of(&w, me);
                     // (A move the foe has hidden or a trap it may hold can show
                     // in the player's own request, which it has seen.)

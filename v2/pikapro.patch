@@ -81,10 +81,10 @@ index cc77b87..c902ec2 100644
  #[cfg(feature = "python")]
 diff --git a/crates/pikapro-py/src/pokerl.rs b/crates/pikapro-py/src/pokerl.rs
 new file mode 100644
-index 0000000..221c343
+index 0000000..43ad6fa
 --- /dev/null
 +++ b/crates/pikapro-py/src/pokerl.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,176 @@
 +//! PokeRL's search arena for Python (`pokerl_core::search`), as `_Arena`.
 +//! Its users are `v2/pokerl/search.py` and its tests.
 +
@@ -184,6 +184,8 @@ index 0000000..221c343
 +    /// Guesses `worlds` worlds for each decision of the seats `who`.
 +    /// Returns what the foe sees in each, `[who, worlds, size]`, and its
 +    /// masks, whether it has a choice there, and which worlds were found.
++    /// Without `clues`, the guesses go only by what has been shown.
++    #[pyo3(signature = (who, seeds, worlds, clues = true))]
 +    #[allow(clippy::type_complexity)]
 +    fn look<'py>(
 +        &mut self,
@@ -191,6 +193,7 @@ index 0000000..221c343
 +        who: PyReadonlyArray1<'py, i64>,
 +        seeds: Vec<u64>,
 +        worlds: usize,
++        clues: bool,
 +    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
 +        let who = seats(&self.arena, who.as_slice()?)?;
 +        if seeds.len() != who.len() || worlds == 0 {
@@ -199,7 +202,7 @@ index 0000000..221c343
 +        let (n, size) = (who.len(), self.arena.size());
 +        let m = n * worlds;
 +        let (mut obs, mut masks, mut asked) = (vec![0.0f32; m * size], vec![false; m * ACTIONS], vec![false; m]);
-+        let fits = py.detach(|| self.arena.look(&who, &seeds, worlds, &mut obs, &mut masks, &mut asked));
++        let fits = py.detach(|| self.arena.look(&who, &seeds, worlds, clues, &mut obs, &mut masks, &mut asked));
 +        Ok((
 +            array(py, obs, vec![n, worlds, size])?,
 +            array(py, masks, vec![n, worlds, ACTIONS])?,

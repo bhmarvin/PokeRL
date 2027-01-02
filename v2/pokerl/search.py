@@ -23,7 +23,7 @@ import json
 import math
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -49,6 +49,9 @@ class Settings:
     # just plays as the network would).
     answer: float = 0.0
     rounds: int = 32
+    # Weigh the guesses by damage, speed and what the foe didn't do (0: go
+    # only by what it has shown).
+    clues: int = 1
 
 
 class Net:
@@ -105,7 +108,7 @@ class Search(Net):
         s, n = self.settings, len(who)
         if seeds is None:
             seeds = self.rng.integers(0, 2**63, n).tolist()
-        obs, masks, asked, fits = arena.look(who, seeds, s.worlds)
+        obs, masks, asked, fits = arena.look(who, seeds, s.worlds, bool(s.clues))
         fits, asked = torch.from_numpy(fits), torch.from_numpy(asked)
         K, A, B = s.worlds, min(s.mine, ACTIONS), min(s.foe, ACTIONS)
 
@@ -236,7 +239,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model")
     p.add_argument("--against", nargs="+", default=["itself", "simple_heuristics"],
-                   help=f"'itself' (the same model without a search), {', '.join(BOTS)} or a saved model")
+                   help="'itself' (the same model without a search), 'no_clues' (the same search without the clues), "
+                   f"{', '.join(BOTS)} or a saved model")
     p.add_argument("--games", type=int, default=1000)
     p.add_argument("--plain", action="store_true", help="play the bots without the search too, on the same battles")
     p.add_argument("--time", type=int, default=0, help="only time this many moves")
@@ -254,8 +258,11 @@ def main() -> None:
         print(json.dumps(clock(model, settings, args.time, args.threads)), flush=True)
         return
     for name in args.against:
-        other = Net(model) if name == "itself" else Bot(name) if name in BOTS else Net(load(name, args.device))
-        if args.plain and name != "itself":
+        if name == "no_clues":
+            other = Search(model, replace(settings, clues=0), seed=1)
+        else:
+            other = Net(model) if name == "itself" else Bot(name) if name in BOTS else Net(load(name, args.device))
+        if args.plain and name not in ("itself", "no_clues"):
             print(json.dumps({"player": "model", "other": name, **play(Net(model), other, args.games, args.seed, args.threads)}), flush=True)
         searcher = Search(model, settings)
         t = time.time()
